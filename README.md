@@ -22,6 +22,7 @@ Both servers run on the DigitalOcean droplet from `/root/database-AEO`.
 | `dashboard.py` | FastAPI app: JSON API + serves `index.html`, `reports.html`, `upload.html`. Also the n8n ingest endpoint. |
 | `mcp_server.py` | MCP server (Streamable HTTP, or stdio with `--stdio`). |
 | `ingest_*.py` | Loaders, one per source (see below). |
+| `ai_visibility_quality.py` | Rules for AI-visibility rows: what the n8n endpoint refuses, the `quality_flags` tags, the weekly completeness check. |
 | `client_context.py` | Shared embed + upsert helpers for brand-context docs. |
 | `analyze_comments.py`, `comment_insights.py` | LLM pass over research comments, then topic clustering + content-gap finder. |
 | `client_report.py` | Terminal lookup: AI visibility summary + Shopify report for one client. |
@@ -61,7 +62,8 @@ code is in git history before that date.
 | `clients` | One row per client (name, slug, manager, seo_manager) | auto-registered by every loader |
 | `client_aliases` | Alternate names that route to an existing client | by hand |
 | `removed_clients` | Clients that must never be re-registered | by hand (see "Removing a client") |
-| `ai_visibility_checks` | One row per client / platform / date / query: score, position, mentions, sources, raw output, `top_brand_attributes` | `ingest_ai_visibility.py`, upload box, n8n |
+| `ai_visibility_checks` | One row per client / platform / date / query: score, position, mentions, sources, raw output, `top_brand_attributes`, `quality_flags` | `ingest_ai_visibility.py`, upload box, n8n |
+| `ai_visibility_rejects` | Rows the n8n endpoint refused, with the reason - explains gaps in a week | n8n endpoint |
 | `shopify_report_sections` | Raw sections of uploaded report / pull files, stored as-is (columns vary). Pull files carry `<period> ga4*`, `<period> gsc_*`, `<period> shopify*`, `meta` and `ai_snapshot` sections; GA4 and GSC are also loaded into their own tables (below) automatically on upload | `ingest_shopify_reports.py`, upload box, MCP `ingest_shopify_file` |
 | `shopify_weekly` | Shopify AI-channel sales (ChatGPT agentic sales etc.) | `ingest_shopify_ai.py` |
 | `ga4_weekly` | GA4 sessions, key events, revenue, AI-referral / direct / YouTube breakdowns per period (weekly or monthly, keyed on the full window). `metrics.invalid` marks known-bad tracking, `metrics.not_reported` lists withheld metrics, `metrics.caveats` keeps the source notes. Clients without GA4 access have no rows | `ingest_ga4_weekly.py` |
@@ -113,6 +115,33 @@ visibility) and the three CSV shapes above, dispatched by filename.
 **From n8n:** `POST /api/ingest/ai-visibility-row`,
 `/api/ingest/reddit-comment`, `/api/ingest/youtube-comment` take one row
 each as JSON (with `passphrase`).
+
+The AI-visibility endpoint is strict, because nobody looks at those rows
+before they land (rules in `ai_visibility_quality.py`):
+
+- **Refused with 422** `{"detail": {"code", "detail"}}`, not stored, logged
+  in `ai_visibility_rejects`: `empty_response`, `placeholder` ("undefined",
+  "[object Object]"...), `api_error_json` / `api_error_text`,
+  `google_signin_wall`, `response_too_short` (< 40 chars),
+  `unknown_client` (the client must already exist - a typo no longer
+  creates a new client), `removed_client`, `unknown_platform` (chatgpt /
+  perplexity / google_ai_mode, aliases accepted), `date_in_future`,
+  `date_too_old` (> 14 days; use the file upload for backfills).
+- **One run per client per week (Mon-Sun):** a row is stored under the
+  date the client's run already has that week, so a re-run updates the
+  existing row or fills its gap instead of adding a duplicate dated the
+  re-run day. The response says `"action": "inserted"` or `"updated"`.
+- **Stored but tagged** in `quality_flags`: `clarifying_question` (the AI
+  asked instead of answering), `short_output` (< 300 chars),
+  `mentions_capped` (more brands than the sheet's 10 mention columns),
+  `position_gt_total`, `score_without_position`, `position_without_score`.
+
+**Is this week complete?** `GET /api/ai-visibility/completeness?week=YYYY-MM-DD&client=<slug>`
+(both optional; default this week, all clients). A client's expected
+queries are every query it has on any platform that week; `missing` is a
+flat list of `{client, platform, query_text, last_reject}` that an n8n
+step can loop over and re-send. `absent_clients` = clients with checks last
+week but none this week.
 
 **Analysis passes** (re-runnable, only process what's new):
 

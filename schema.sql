@@ -164,6 +164,29 @@ BEGIN
     END IF;
 END $$;
 
+-- Data-quality tags set on every ingest (see ai_visibility_quality.py):
+-- clarifying_question, short_output, mentions_capped, position_gt_total,
+-- score_without_position, position_without_score, empty_response.
+ALTER TABLE ai_visibility_checks
+    ADD COLUMN IF NOT EXISTS quality_flags TEXT[] NOT NULL DEFAULT '{}';
+
+-- Rows the n8n endpoint refused (empty / junk AI response, unknown client
+-- or platform, impossible date). Kept so a gap in a week can be explained
+-- and re-sent; the weekly completeness check reads it.
+CREATE TABLE IF NOT EXISTS ai_visibility_rejects (
+    id SERIAL PRIMARY KEY,
+    received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    client TEXT,
+    platform TEXT,
+    check_date DATE,
+    query_text TEXT,
+    reason TEXT NOT NULL,
+    detail TEXT,
+    raw_len INT
+);
+CREATE INDEX IF NOT EXISTS ai_visibility_rejects_date_idx
+    ON ai_visibility_rejects (check_date);
+
 -- Raw comment/post research data pulled from Reddit and YouTube export
 -- tools (see ingest_reddit_csv.py / ingest_youtube_csv.py). One row per
 -- source (a Reddit post or YouTube video) in research_sources, one row

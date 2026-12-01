@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from db import get_conn
+from ai_visibility_quality import RejectedRow, weekly_completeness
 from ingest_ai_visibility import ingest_file as ingest_ai_file, ingest_row as ingest_ai_row
 from ingest_reddit_csv import ingest_comment as ingest_reddit_comment, ingest_file as ingest_reddit_file
 from ingest_shopify_reports import ingest_file as ingest_shopify_file
@@ -353,10 +354,18 @@ def ingest_ai_visibility_row(row: AIVisibilityRow):
     visibility check in hand (e.g. an n8n workflow, right after it writes
     that same row to its Sheets report) and want it in the database
     immediately, instead of exporting a batch of rows to .xlsx and
-    someone re-uploading it by hand. Same upsert key as every other
-    ingestion path (client + platform + check_date + query hash), so
-    re-sending a corrected row updates it in place rather than
-    duplicating it.
+    someone re-uploading it by hand.
+
+    Stricter than the file upload, because nobody looks at these rows
+    before they land (rules in ai_visibility_quality.py):
+    - 422 {"code", "detail"} for an empty or junk AI response, an unknown
+      client or platform, or an impossible date. The row is not stored
+      (it would count as a false 0 score) but logged in
+      ai_visibility_rejects, so n8n's Retry On Fail / error output can
+      re-send it and the weekly completeness check can explain the gap.
+    - Re-sending a query in the same week (Mon-Sun) updates that week's
+      row instead of adding a second one dated the re-run day.
+    - The response says "inserted" or "updated" plus any quality_flags.
     """
     if UPLOAD_PASSPHRASE and row.passphrase != UPLOAD_PASSPHRASE:
         raise HTTPException(status_code=401, detail="Wrong passphrase.")
@@ -377,8 +386,22 @@ def ingest_ai_visibility_row(row: AIVisibilityRow):
             related_queries=row.related_queries,
             source_file=row.source_file,
         )
+    except RejectedRow as e:
+        raise HTTPException(status_code=422, detail={"code": e.code, "detail": str(e)})
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/ai-visibility/completeness")
+def ai_visibility_completeness(week: Optional[_date] = None, client: Optional[str] = None):
+    """
+    Is a week's AI-visibility run complete? `week` is any date in the week
+    (default: this week, Mon-Sun); `client` an optional slug. `missing`
+    is a flat list of {client, platform, query_text, last_reject} - an
+    n8n step after the run can loop over it and re-send each one.
+    """
+    with get_conn() as conn, conn.cursor() as cur:
+        return weekly_completeness(cur, week, client)
 
 
 class RedditCommentRow(BaseModel):
