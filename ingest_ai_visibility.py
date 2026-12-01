@@ -26,6 +26,7 @@ from pathlib import Path
 import pandas as pd
 from psycopg.types.json import Jsonb
 
+from ai_visibility_quality import RejectedRow, check_api_row, log_reject, quality_flags, week_bounds
 from db import get_conn
 
 FILENAME_RE = re.compile(
@@ -45,6 +46,8 @@ DATE_IN_NAME_RE = re.compile(
 # shows up in the filename, so a brand-new platform doesn't break this.
 PLATFORM_ALIASES = {
     "ai mode": "google_ai_mode",
+    "google ai mode": "google_ai_mode",
+    "google": "google_ai_mode",
     "gpt": "chatgpt",
     "chatgpt": "chatgpt",
     "perplexity": "perplexity",
@@ -132,7 +135,11 @@ class RemovedClientError(ValueError):
     """The client was removed on purpose (removed_clients) - don't load it."""
 
 
-def get_or_create_client(cur, name: str) -> int:
+class UnknownClientError(ValueError):
+    """No client matches this name, and the caller may not create one."""
+
+
+def get_or_create_client(cur, name: str, create: bool = True) -> int:
     name = name.strip()
     slug = slugify(name)
     key = flatten(name)
@@ -157,6 +164,11 @@ def get_or_create_client(cur, name: str) -> int:
     row = cur.fetchone()
     if row:
         return row["id"]
+    if not create:
+        raise UnknownClientError(
+            f"no client matches '{name}' - check the spelling, or add the client "
+            "(or an alias) in the database first"
+        )
     cur.execute(
         "INSERT INTO clients (name, slug) VALUES (%s, %s) RETURNING id;",
         (name, slug),
@@ -192,12 +204,12 @@ def upsert_ai_visibility_row(
             client_id, platform, check_date, query_text, query_hash,
             raw_output, urls, mentions, visibility_score, total_brands,
             brand_position, top_brand_attributes, sources, related_queries,
-            source_file
+            source_file, quality_flags
         ) VALUES (
             %(client_id)s, %(platform)s, %(check_date)s, %(query_text)s, %(query_hash)s,
             %(raw_output)s, %(urls)s, %(mentions)s, %(visibility_score)s, %(total_brands)s,
             %(brand_position)s, %(top_brand_attributes)s, %(sources)s, %(related_queries)s,
-            %(source_file)s
+            %(source_file)s, %(quality_flags)s
         )
         ON CONFLICT (client_id, platform, check_date, query_hash) DO UPDATE SET
             raw_output = EXCLUDED.raw_output,
@@ -210,7 +222,9 @@ def upsert_ai_visibility_row(
             sources = EXCLUDED.sources,
             related_queries = EXCLUDED.related_queries,
             source_file = EXCLUDED.source_file,
-            ingested_at = now();
+            quality_flags = EXCLUDED.quality_flags,
+            ingested_at = now()
+        RETURNING (xmax = 0) AS inserted, quality_flags;
         """,
         {
             "client_id": client_id,
@@ -228,8 +242,11 @@ def upsert_ai_visibility_row(
             "sources": Jsonb(sources or []),
             "related_queries": Jsonb(related_queries or []),
             "source_file": source_file,
+            "quality_flags": quality_flags(raw_output, mentions, visibility_score,
+                                           total_brands, brand_position),
         },
     )
+    return cur.fetchone()
 
 
 def ingest_row(
@@ -253,9 +270,11 @@ def ingest_row(
     file involved. The entry point for automations (n8n, etc.) that have
     a row in hand as soon as it's produced and want it in the database
     immediately, instead of batching into a spreadsheet -> .xlsx ->
-    manual upload round trip. Same client dedup and platform
-    normalization as the file-based path; same upsert key, so re-sending
-    a corrected row updates it in place instead of duplicating.
+    manual upload round trip. Same client matching and platform
+    normalization as the file-based path, but stricter: the client must
+    already exist, and empty / junk responses are refused with
+    RejectedRow (and logged in ai_visibility_rejects). A re-send in the
+    same Mon-Sun week updates that week's row instead of duplicating it.
     """
     query_text = (query_text or "").strip()
     if not query_text:
@@ -265,12 +284,34 @@ def ingest_row(
         raise ValueError("client is required")
 
     platform_norm = normalize_platform(platform or "")
+    raw_output = clean_str(raw_output)
     with get_conn() as conn:
         with conn.cursor() as cur:
-            client_id = get_or_create_client(cur, client)
-            upsert_ai_visibility_row(
-                cur, client_id, platform_norm, check_date, query_text,
-                raw_output=clean_str(raw_output),
+            try:
+                check_api_row(platform_norm, check_date, raw_output)
+                client_id = get_or_create_client(cur, client, create=False)
+            except (RejectedRow, UnknownClientError, RemovedClientError) as e:
+                code = getattr(e, "code", None) or (
+                    "unknown_client" if isinstance(e, UnknownClientError) else "removed_client")
+                log_reject(cur, client=client, platform=platform_norm, check_date=check_date,
+                           query_text=query_text, raw_output=raw_output, code=code, detail=str(e))
+                conn.commit()           # keep the log entry; the caller gets the error
+                raise RejectedRow(code, str(e)) from e
+
+            # One date per client per week (Mon-Sun): a re-run joins the
+            # run already stored that week, so re-sending a query updates
+            # its row (or fills its gap) instead of adding a second row /
+            # a second report dated the re-run day.
+            week_start, week_end = week_bounds(check_date)
+            cur.execute(
+                """SELECT min(check_date) AS d FROM ai_visibility_checks
+                    WHERE client_id = %s AND check_date BETWEEN %s AND %s""",
+                (client_id, week_start, week_end),
+            )
+            stored_date = cur.fetchone()["d"] or check_date
+            result = upsert_ai_visibility_row(
+                cur, client_id, platform_norm, stored_date, query_text,
+                raw_output=raw_output,
                 urls=coerce_list(urls),
                 mentions=coerce_list(mentions),
                 visibility_score=clean_num(visibility_score),
@@ -283,10 +324,12 @@ def ingest_row(
             )
     return {
         "status": "ok",
+        "action": "inserted" if result["inserted"] else "updated",
         "client": client,
         "client_slug": slugify(client),
         "platform": platform_norm,
-        "check_date": str(check_date),
+        "check_date": str(stored_date),
+        "quality_flags": result["quality_flags"],
     }
 
 
