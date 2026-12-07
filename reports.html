@@ -152,7 +152,8 @@
 </div>
 
 <script>
-const PLATFORM_COLORS = { google_ai_mode: '#4C8DFF', chatgpt: '#3ECF8E', perplexity: '#A78BFA' };
+// Same validated dark-mode trio as the main dashboard (all-pairs CVD-safe on the dark surface).
+const PLATFORM_COLORS = { google_ai_mode: '#3987e5', perplexity: '#d95926', chatgpt: '#199e70' };
 const PLATFORM_LABELS = { google_ai_mode: 'Google AI Mode', chatgpt: 'ChatGPT', perplexity: 'Perplexity' };
 const AVATAR_PALETTE = ['#4C8DFF', '#3ECF8E', '#A78BFA', '#F0A83C', '#F0708A', '#5EC8D8'];
 
@@ -161,9 +162,9 @@ function platformLabel(p) {
   return PLATFORM_LABELS[p] || p.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
 }
 function escapeHtml(s) {
-  const div = document.createElement('div');
-  div.textContent = s ?? '';
-  return div.innerHTML;
+  // Escapes quotes too, so the result is safe inside attribute values
+  // (href="...", data-*="..."), not just between tags.
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 function hashColor(str) {
   let h = 0;
@@ -248,7 +249,7 @@ async function loadClients() {
     document.getElementById('content').innerHTML = '<div class="empty">No clients loaded yet.</div>';
     return;
   }
-  select.innerHTML = clients.map(c => `<option value="${c.slug}">${c.name}</option>`).join('');
+  select.innerHTML = clients.map(c => `<option value="${escapeHtml(c.slug)}">${escapeHtml(c.name)}</option>`).join('');
   select.addEventListener('change', () => loadWeeks(select.value));
   loadWeeks(select.value);
 }

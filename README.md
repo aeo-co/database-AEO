@@ -161,11 +161,41 @@ Pages: `/` (per-client dashboard), `/reports.html` (weekly reports),
 `/upload.html` (upload). Only these three files and `/vendor` are
 served - never the repo directory.
 
+The client page has tabs; the URL keeps the client and tab
+(`/#winona/search`), so a view can be linked. Each tab loads only when
+opened.
+
+| Tab | Shows |
+|---|---|
+| Overview | Headline tiles (AI visibility this week vs last, organic clicks and sessions for the latest month vs the month before, audience questions), monthly trends, score by platform |
+| AI visibility | Platform summary, **data quality** for a chosen week (checks received per platform vs expected, missing / refused / flagged rows, which other clients are incomplete), competitors mentioned alongside, most-cited sources, every query with its full response |
+| Search | Monthly / weekly GSC: clicks, impressions, CTR, position with change; clicks, branded vs non-branded, AI Overview impressions and position trends; a breakdown table (top pages, queries, countries, devices, search appearance, AI-Overview pages) for any period. Concern queries only behind the "internal only" toggle |
+| Traffic | Monthly / weekly GA4: sessions, engaged, key events, revenue ("Not reported" where the source withholds it), AI-assistant sessions; trends; AI sessions by source (top 3 + Other); all periods. Invalid periods are listed in a note and not plotted |
+| Research | Reddit / YouTube: sentiment split, most-discussed brands, topics (click one to filter questions), searchable questions, filterable comments, most-discussed threads |
+| Shopify | Raw Shopify sections only, until the new upload framework |
+
+Charts follow one set of rules: one y-axis per chart, a legend for two
+or more series, a table view behind every chart, and platform / series
+colours from a palette validated for colour-blind readers on the dark
+surface (blue / orange / aqua; sentiment blue vs red with a gray middle).
+A "Data through" line under the tabs shows each source's latest date and
+turns amber when it is more than two weeks old.
+
 Read endpoints (all take `?client=<slug>`):
 `/api/clients`, `/api/summary`, `/api/queries`, `/api/mentions`,
-`/api/top-sources`, `/api/shopify-report`, `/api/report-weeks`,
-`/api/trend`, `/api/research-sources`, `/api/research-comments`,
-`/api/research-stats`, and `/reports/{client_slug}/{date}.json`.
+`/api/top-sources`, `/api/shopify-report` (Shopify sections only),
+`/api/report-weeks`, `/api/trend`, `/api/research-sources`,
+`/api/research-comments`, `/api/research-stats`, and
+`/reports/{client_slug}/{date}.json`. For the tabs: `/api/overview`,
+`/api/ga4`, `/api/gsc`, `/api/gsc-breakdown` (`kind`, `period`,
+`period_kind`, `internal`), `/api/research/overview`,
+`/api/research/questions`, `/api/research/topics`,
+`/api/research/comments`, `/api/research/sources` - these call the same
+functions as the MCP tools, so the dashboard and Echo always agree.
+`/api/ai-visibility/quality` (`client`, optional `week`) feeds the data
+quality view: one client's completeness, missing checks, flagged and
+refused rows for a week (default: the latest week with checks), plus a
+status line for every other client.
 Feed endpoints for the live-data banner: `/api/recent-uploads`,
 `/api/latest-ingest`. Write endpoints: `POST /api/upload` plus the three
 n8n endpoints above.
