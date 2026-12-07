@@ -3,13 +3,14 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Smart Marketer — AI visibility</title>
+<title>Smart Marketer — Client dashboard</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=IBM+Plex+Mono:wght@500;600&family=IBM+Plex+Sans:wght@400;500&display=swap" rel="stylesheet">
 <script src="/vendor/chart.umd.min.js"></script>
 <style>
   :root {
+    color-scheme: dark;
     --bg: #0C0C0E;
     --surface: #121316;
     --surface-2: #17181C;
@@ -22,6 +23,18 @@
     --success: #3ECF8E;
     --danger: #F0708A;
     --radius: 10px;
+    /* Chart roles - dark steps of the validated categorical palette
+       (first three slots pass all-pairs CVD + normal-vision checks on
+       --surface). Diverging pair for sentiment: blue <-> red, gray midpoint. */
+    --series-1: #3987e5;
+    --series-2: #d95926;
+    --series-3: #199e70;
+    --series-other: #5A5B61;
+    --pos: #3987e5;
+    --neg: #e66767;
+    --mid: #383835;
+    --mid-2: #4b4b47;
+    --grid: #1B1D21;
   }
   * { box-sizing: border-box; }
   body {
@@ -29,10 +42,12 @@
     background: var(--bg);
     color: var(--text);
     font-family: 'IBM Plex Sans', sans-serif;
-    padding: 24px 20px 60px;
+    padding: 24px 16px 60px;
     -webkit-font-smoothing: antialiased;
   }
-  .wrap { max-width: 1120px; margin: 0 auto; }
+  .wrap { max-width: 1120px; margin: 0 auto; min-width: 0; }
+  main, .grid-2 > *, .tiles > * { min-width: 0; }
+  .freshness { word-break: break-word; }
 
   .plat-tag { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; }
   .plat-youtube { background: #3b1f22; color: #ff6b6b; }
@@ -41,15 +56,12 @@
   .src-link:hover { color: var(--accent); }
   td.num { text-align: right; font-variant-numeric: tabular-nums; }
   td.muted, .muted { color: var(--text-muted); }
-  .table-scroll { overflow-x: auto; }
-  .table-scroll table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  .table-scroll th { text-align: left; color: var(--text-faint); font-weight: 500; padding: 6px 10px; border-bottom: 1px solid var(--border); }
-  .table-scroll td { padding: 8px 10px; border-bottom: 1px solid var(--border-soft); vertical-align: top; }
-  /* Live-data banner: always visible, pulsing dot, refreshes itself */
+
+  /* Live-data banner */
   #data-banner {
     display: none; align-items: center; gap: 10px;
     background: var(--surface); border: 1px solid var(--border);
-    border-radius: var(--radius); padding: 10px 14px; margin-bottom: 16px;
+    border-radius: var(--radius); padding: 10px 14px; margin: 14px 0 0;
     font-size: 13px; color: var(--text-muted);
   }
   #data-banner.visible { display: flex; }
@@ -68,12 +80,10 @@
   #data-banner a { color: var(--text); text-decoration: none; border-bottom: 1px solid var(--border); }
   #data-banner a:hover { color: var(--accent); }
 
-
-
-  /* Masthead: plain editorial, no buttons-as-pills */
+  /* Masthead */
   header {
     display: flex; justify-content: space-between; align-items: flex-end;
-    gap: 20px; margin-bottom: 4px; flex-wrap: wrap;
+    gap: 20px; flex-wrap: wrap;
     padding-bottom: 14px; border-bottom: 1px solid var(--border);
   }
   h1 {
@@ -81,57 +91,67 @@
     font-size: 24px; margin: 0; letter-spacing: -0.02em; line-height: 1;
   }
   h1 a { color: inherit; text-decoration: none; }
-  .sub { color: var(--text-muted); font-size: 13px; margin: 6px 0 0; }
   .nav-links { display: flex; gap: 18px; margin-top: 6px; }
   .nav-links a {
     color: var(--text-muted); font-size: 13px; text-decoration: none;
     border-bottom: 1px solid transparent; padding-bottom: 1px;
   }
   .nav-links a:hover { color: var(--text); border-bottom-color: var(--text-muted); }
-  select {
+  select, input[type="search"] {
     background: var(--surface); border: 1px solid var(--border);
-    color: var(--text); font-family: inherit; font-size: 14px;
-    padding: 7px 12px; border-radius: 8px; min-width: 190px; font-size: 13px;
+    color: var(--text); font-family: inherit; font-size: 13px;
+    padding: 7px 12px; border-radius: 8px;
   }
-  select:focus { outline: none; border-color: var(--accent); }
+  #client-select { min-width: 190px; max-width: 100%; }
+  @media (max-width: 520px) { #client-select { min-width: 0; } .header-controls { width: 100%; } .header-controls select { flex: 1; } }
+  select:focus, input:focus, button:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
   .header-controls { display: flex; gap: 10px; align-items: center; }
 
-  /* Summary: one asymmetric strip. Big numeral left, plain stat rows right. */
-  .summary {
-    display: grid; grid-template-columns: 300px 1fr;
-    border: 1px solid var(--border); border-radius: var(--radius);
-    background: var(--surface); margin-top: 20px; overflow: hidden;
+  /* Tabs */
+  .tabs {
+    display: flex; gap: 2px; margin-top: 18px; border-bottom: 1px solid var(--border);
+    overflow-x: auto; scrollbar-width: none;
   }
-  @media (max-width: 760px) { .summary { grid-template-columns: 1fr; } }
-  .summary-hero {
-    padding: 20px 22px; border-right: 1px solid var(--border-soft);
-    display: flex; flex-direction: column; justify-content: center;
+  .tabs::-webkit-scrollbar { display: none; }
+  .tab {
+    background: none; border: none; color: var(--text-muted); font-family: inherit;
+    font-size: 13.5px; padding: 10px 14px; cursor: pointer; white-space: nowrap;
+    border-bottom: 2px solid transparent; margin-bottom: -1px;
   }
-  @media (max-width: 760px) { .summary-hero { border-right: none; border-bottom: 1px solid var(--border-soft); } }
-  .summary-hero .platform { font-size: 11px; color: var(--text-muted); margin-bottom: 6px; }
-  .big-score {
-    font-family: 'IBM Plex Mono', monospace; font-weight: 600;
-    font-size: 46px; line-height: 1; letter-spacing: -0.04em;
-  }
-  .summary-hero .of { font-size: 12px; color: var(--text-faint); margin-top: 4px; font-family: 'IBM Plex Mono', monospace; }
-  .summary-hero .note { font-size: 12px; color: var(--text-muted); margin-top: 10px; line-height: 1.55; }
-  .summary-rows { display: flex; flex-direction: column; }
-  .summary-row {
-    display: grid; grid-template-columns: 140px 1fr 100px 90px;
-    align-items: center; gap: 16px;
-    padding: 10px 20px; font-size: 13px;
-  }
-  .summary-row + .summary-row { border-top: 1px solid var(--border-soft); }
-  @media (max-width: 640px) { .summary-row { grid-template-columns: 120px 1fr; } .summary-row .pos, .summary-row .q { display: none; } }
-  .summary-row .platform { color: var(--text); font-weight: 500; }
-  .summary-row .bar-track { height: 3px; background: var(--surface-2); border-radius: 2px; overflow: hidden; }
-  .summary-row .bar-fill { height: 100%; border-radius: 2px; }
-  .summary-row .score, .summary-row .pos, .summary-row .q {
-    font-family: 'IBM Plex Mono', monospace; font-size: 12.5px; color: var(--text-muted); text-align: right;
-  }
-  .summary-row .score { color: var(--text); font-weight: 600; }
+  .tab:hover { color: var(--text); }
+  .tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
+  .freshness { font-size: 12px; color: var(--text-faint); margin: 10px 0 0; font-family: 'IBM Plex Mono', monospace; }
+  .freshness b { color: var(--text-muted); font-weight: 500; }
+  .freshness .stale { color: var(--accent); }
 
-  /* Sections: quiet, no card-in-card noise */
+  /* Filter row: one row above everything it scopes */
+  .filter-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 18px; }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .seg button {
+    background: var(--surface); color: var(--text-muted); border: none; font-family: inherit;
+    font-size: 12.5px; padding: 7px 14px; cursor: pointer;
+  }
+  .seg button + button { border-left: 1px solid var(--border); }
+  .seg button[aria-pressed="true"] { background: var(--surface-2); color: var(--text); }
+  .filter-row .spacer { flex: 1; }
+  .check { font-size: 12.5px; color: var(--text-muted); display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+
+  /* Stat tiles */
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr)); gap: 12px; margin-top: 18px; }
+  @media (max-width: 520px) { .tiles { grid-template-columns: 1fr 1fr; } .tile .value { font-size: 22px; } }
+  .tile {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 14px 16px; min-width: 0;
+  }
+  .tile .label { font-size: 12px; color: var(--text-muted); }
+  .tile .value { font-size: 28px; font-weight: 500; margin-top: 6px; line-height: 1.1; letter-spacing: -0.02em; }
+  .tile .sub { font-size: 12px; color: var(--text-faint); margin-top: 6px; line-height: 1.45; }
+  .delta { font-family: 'IBM Plex Mono', monospace; font-size: 12px; }
+  .delta.up { color: var(--success); }
+  .delta.down { color: var(--danger); }
+  .delta.flat { color: var(--text-muted); }
+
+  /* Sections & cards */
   section.block { margin-top: 26px; }
   .block-head {
     display: flex; justify-content: space-between; align-items: baseline;
@@ -142,48 +162,104 @@
     margin: 0; letter-spacing: -0.01em;
   }
   .block-head .hint { font-size: 12.5px; color: var(--text-faint); }
-  .inner {
-    border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface);
+  .inner { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: start; }
+  @media (max-width: 820px) { .grid-2 { grid-template-columns: 1fr; } }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; min-width: 0; }
+  .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+  .card-title { min-width: 0; }
+  .card-head h3 { font-size: 13px; font-weight: 500; margin: 0; color: var(--text); }
+  .card-sub { font-size: 11.5px; color: var(--text-faint); margin: 3px 0 0; line-height: 1.4; }
+  .card-head .hint { font-size: 11.5px; color: var(--text-faint); }
+  /* Real buttons in card corners: bordered, icon + label, clear hover / focus / on states */
+  .card-btn {
+    flex: none; display: inline-flex; align-items: center; gap: 6px;
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px;
+    color: var(--text-muted); font-family: inherit; font-size: 12px; font-weight: 500;
+    padding: 5px 10px; cursor: pointer; line-height: 1; white-space: nowrap;
+    transition: color .12s, border-color .12s, background .12s;
   }
+  .card-btn svg { width: 13px; height: 13px; flex: none; }
+  .card-btn:hover { color: var(--text); border-color: #3a3d44; background: #1c1e23; }
+  .card-btn:active { transform: translateY(1px); }
+  .card-btn:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .card-btn[aria-pressed="true"] { color: var(--accent); border-color: #5a4318; background: #1d170b; }
+  .card .note { font-size: 12px; color: var(--text-faint); margin: 8px 0 0; line-height: 1.5; }
+  .link-btn {
+    background: none; border: none; color: var(--text-faint); font-family: inherit; font-size: 11.5px;
+    cursor: pointer; padding: 0; border-bottom: 1px solid var(--border);
+  }
+  .link-btn:hover { color: var(--text); }
+  .chart-wrap { position: relative; height: 210px; margin-top: 10px; }
+  .chart-wrap.short { height: 170px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 8px; font-size: 12px; color: var(--text-muted); }
+  .legend .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+  .table-view { display: none; margin-top: 10px; max-height: 260px; overflow: auto; }
+  /* Table button swaps the chart for its numbers (and back) */
+  .card.show-table .chart-wrap, .card.show-table .legend { display: none; }
+  .card.show-table .table-view { display: block; min-height: 170px; }
+  .mini-head { font-size: 12px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; margin: 0; }
+  .warn {
+    border: 1px solid #5a4318; background: #1d170b; color: #e7c48a; border-radius: 8px;
+    font-size: 12.5px; padding: 8px 12px; margin-top: 12px; line-height: 1.5;
+  }
+  .internal { border-color: #5a2430; background: #1d0c10; color: #f0a6b4; }
 
-  /* Chart + co-mentions pair */
+  /* AI visibility summary strip */
+  .summary {
+    display: grid; grid-template-columns: 300px 1fr;
+    border: 1px solid var(--border); border-radius: var(--radius);
+    background: var(--surface); margin-top: 20px; overflow: hidden;
+  }
+  @media (max-width: 760px) { .summary { grid-template-columns: 1fr; } }
+  .summary-hero { padding: 20px 22px; border-right: 1px solid var(--border-soft); display: flex; flex-direction: column; justify-content: center; }
+  @media (max-width: 760px) { .summary-hero { border-right: none; border-bottom: 1px solid var(--border-soft); } }
+  .summary-hero .platform { font-size: 12px; color: var(--text-muted); margin: 0 0 6px; }
+  .big-score { font-weight: 500; font-size: 46px; line-height: 1; letter-spacing: -0.03em; }
+  .summary-hero .of { font-size: 12px; color: var(--text-faint); margin: 4px 0 0; }
+  .summary-hero .note { font-size: 12px; color: var(--text-muted); margin-top: 10px; line-height: 1.55; }
+  .summary-rows { display: flex; flex-direction: column; justify-content: center; }
+  .summary-row { display: grid; grid-template-columns: 140px 1fr 70px 90px; align-items: center; gap: 16px; padding: 10px 20px; font-size: 13px; }
+  .summary-row + .summary-row { border-top: 1px solid var(--border-soft); }
+  @media (max-width: 640px) { .summary-row { grid-template-columns: 110px 1fr 50px; } .summary-row .q { display: none; } }
+  .bar-track { height: 4px; background: var(--surface-2); border-radius: 2px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 2px; }
+  .summary-row .score, .summary-row .q { font-family: 'IBM Plex Mono', monospace; font-size: 12.5px; color: var(--text-muted); text-align: right; }
+  .summary-row .score { color: var(--text); font-weight: 600; }
+  .swatch { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 8px; }
+
   .pair { display: grid; grid-template-columns: 1.35fr 1fr; }
   @media (max-width: 760px) { .pair { grid-template-columns: 1fr; } }
-  .pair > div { padding: 16px 20px; }
+  .pair > div { padding: 16px 20px; min-width: 0; }
   .pair > div:first-child { border-right: 1px solid var(--border-soft); }
   @media (max-width: 760px) { .pair > div:first-child { border-right: none; border-bottom: 1px solid var(--border-soft); } }
-  .chart-box { height: 180px; margin-top: 10px; }
-  .mini-head { font-size: 12px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; }
 
-  /* Mentions & sources: plain ranked list, no avatars, no chips */
+  /* Ranked lists */
   .rank-list { list-style: none; margin: 10px 0 0; padding: 0; }
-  .rank-list li {
-    display: flex; align-items: baseline; gap: 12px;
-    padding: 6px 0; font-size: 13px;
-  }
+  .rank-list li { display: flex; align-items: baseline; gap: 12px; padding: 6px 0; font-size: 13px; }
   .rank-list li + li { border-top: 1px solid var(--border-soft); }
-  .rank-list .n {
-    font-family: 'IBM Plex Mono', monospace; font-size: 11px;
-    color: var(--text-faint); width: 18px; flex-shrink: 0; text-align: right;
-  }
+  .rank-list .n { font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: var(--text-faint); width: 18px; flex-shrink: 0; text-align: right; }
   .rank-list .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .rank-list .count { font-family: 'IBM Plex Mono', monospace; font-size: 12px; color: var(--text-muted); }
-  .list-empty { color: var(--text-muted); font-size: 13px; padding: 18px 0 6px; margin: 0; }
+  .list-empty { color: var(--text-muted); font-size: 13px; padding: 14px 0 6px; margin: 0; }
 
-  /* Query table: hairlines only where they carry meaning */
+  /* Tables */
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th {
     text-align: left; color: var(--text-faint); font-weight: 500;
     padding: 9px 14px; font-size: 10.5px; text-transform: uppercase;
-    letter-spacing: 0.05em; border-bottom: 1px solid var(--border);
+    letter-spacing: 0.05em; border-bottom: 1px solid var(--border); white-space: nowrap;
   }
+  th.num { text-align: right; }
   td { padding: 8px 14px; border-bottom: 1px solid var(--border-soft); vertical-align: top; }
   tr:last-child td { border-bottom: none; }
+  .card table th, .card table td { padding-left: 0; }
   tr.row:hover { background: var(--surface-2); cursor: pointer; }
   .plat { font-size: 12px; font-weight: 500; white-space: nowrap; }
   .date { font-family: 'IBM Plex Mono', monospace; font-size: 12px; color: var(--text-muted); white-space: nowrap; }
-  .query-cell { max-width: 380px; }
+  .query-cell { max-width: 420px; }
   .num { font-family: 'IBM Plex Mono', monospace; font-size: 12.5px; color: var(--text-muted); white-space: nowrap; }
+  .wrap-cell { word-break: break-word; }
   .detail { display: none; background: var(--surface-2); }
   .detail.open { display: table-row; }
   .detail td { color: var(--text-muted); font-size: 12.5px; line-height: 1.6; padding: 14px 16px; }
@@ -193,448 +269,1108 @@
   .tag { display: inline-block; margin: 2px 6px 2px 0; color: var(--text-muted); font-size: 12px; }
   .tag:not(:last-child)::after { content: ','; }
   .empty { color: var(--text-muted); text-align: center; padding: 44px 0; font-size: 13.5px; }
-
-  /* Shopify sections */
-  .section-details { border-bottom: 1px solid var(--border-soft); }
-  .section-details:last-child { border-bottom: none; }
-  .section-details summary {
-    cursor: pointer; padding: 10px 18px; list-style: none;
-    display: flex; align-items: baseline; gap: 10px;
+  .loading { opacity: .45; transition: opacity .15s; pointer-events: none; }
+  /* Thin progress bar at the very top: visible whenever anything is loading */
+  #progress {
+    position: fixed; top: 0; left: 0; right: 0; height: 2px; z-index: 50;
+    background: linear-gradient(90deg, transparent, var(--accent), transparent);
+    background-size: 40% 100%; background-repeat: no-repeat;
+    opacity: 0; transition: opacity .2s; animation: slide 1.1s linear infinite;
   }
-  .section-details summary::-webkit-details-marker { display: none; }
-  .section-details summary:hover { background: var(--surface-2); }
-  .section-details summary .s-name { font-size: 14px; font-weight: 500; color: var(--text); }
-  .section-details summary .section-meta { color: var(--text-faint); font-size: 12px; font-family: 'IBM Plex Mono', monospace; }
+  #progress.on { opacity: 1; }
+  @keyframes slide { from { background-position: -40% 0; } to { background-position: 140% 0; } }
+  .loader-panel {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 12px; padding: 70px 0; color: var(--text-muted); font-size: 13.5px;
+  }
+  .spinner {
+    width: 22px; height: 22px; border-radius: 50%;
+    border: 2px solid var(--border); border-top-color: var(--accent);
+    animation: spin .8s linear infinite;
+  }
+  .spinner.sm { width: 12px; height: 12px; border-width: 2px; display: inline-block; vertical-align: -2px; margin-right: 6px; }
+  .loader-panel .slow { font-size: 12px; color: var(--text-faint); visibility: hidden; }
+  .loader-panel .slow.show { visibility: visible; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { #progress, .spinner { animation-duration: 3s; } }
   .table-scroll { overflow-x: auto; padding: 0 18px 14px; }
-  /* Queries dropdown */
-  .queries-details { border-bottom: none; }
-  .queries-details summary {
-    cursor: pointer; padding: 10px 18px; list-style: none;
-    display: flex; align-items: baseline; gap: 10px;
-  }
-  .queries-details summary::-webkit-details-marker { display: none; }
-  .queries-details summary:hover { background: var(--surface-2); }
-  .queries-details summary .s-name { font-size: 14px; font-weight: 500; color: var(--text); }
-  .queries-details summary .section-meta { color: var(--text-faint); font-size: 12px; font-family: 'IBM Plex Mono', monospace; }
-  .queries-details summary::after {
-    content: '+'; margin-left: auto; color: var(--text-faint);
-    font-family: 'IBM Plex Mono', monospace; font-size: 14px;
-  }
-  .queries-details[open] summary::after { content: '–'; }
-  .queries-details[open] summary { border-bottom: 1px solid var(--border-soft); }
-  /* Shopify dropdown */
-  .shopify-details summary, .shopify-details { border-bottom: none; }
-  .shopify-details summary {
-    cursor: pointer; padding: 10px 18px; list-style: none;
-    display: flex; align-items: baseline; gap: 10px;
-  }
-  .shopify-details summary::-webkit-details-marker { display: none; }
-  .shopify-details summary:hover { background: var(--surface-2); }
-  .shopify-details summary .s-name { font-size: 14px; font-weight: 500; color: var(--text); }
-  .shopify-details summary .section-meta { color: var(--text-faint); font-size: 12px; font-family: 'IBM Plex Mono', monospace; }
-  .shopify-details summary::after {
-    content: '+'; margin-left: auto; color: var(--text-faint);
-    font-family: 'IBM Plex Mono', monospace; font-size: 14px;
-  }
-  .shopify-details[open] summary::after { content: '–'; }
-  .shopify-details[open] summary { border-bottom: 1px solid var(--border-soft); }
   .table-scroll table { min-width: 100%; font-size: 12.5px; }
   .table-scroll th, .table-scroll td { white-space: nowrap; padding-left: 0; }
-  .table-scroll th:last-child, .table-scroll td:last-child { padding-right: 0; }
+
+  /* Collapsible sections (queries, Shopify) */
+  details.fold summary {
+    cursor: pointer; padding: 10px 18px; list-style: none;
+    display: flex; align-items: baseline; gap: 10px;
+  }
+  details.fold summary::-webkit-details-marker { display: none; }
+  details.fold summary:hover { background: var(--surface-2); }
+  details.fold summary .s-name { font-size: 14px; font-weight: 500; color: var(--text); }
+  details.fold summary .section-meta { color: var(--text-faint); font-size: 12px; font-family: 'IBM Plex Mono', monospace; }
+  details.fold summary::after { content: '+'; margin-left: auto; color: var(--text-faint); font-family: 'IBM Plex Mono', monospace; font-size: 14px; }
+  details.fold[open] summary::after { content: '–'; }
+  details.fold[open] > summary { border-bottom: 1px solid var(--border-soft); }
+  details.fold + details.fold { border-top: 1px solid var(--border-soft); }
+
+  /* Sentiment + brand bars */
+  .seg-bar { display: flex; height: 14px; border-radius: 4px; overflow: hidden; gap: 2px; margin-top: 12px; }
+  .seg-bar span { display: block; height: 100%; }
+  .seg-bar.thin { height: 6px; margin-top: 0; border-radius: 3px; }
+  .seg-legend { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 10px; font-size: 12px; color: var(--text-muted); }
+  .seg-legend b { color: var(--text); font-weight: 500; font-family: 'IBM Plex Mono', monospace; font-size: 12px; }
+  .brand-row { display: grid; grid-template-columns: minmax(90px, 1.2fr) 52px 1.6fr 104px; gap: 12px; align-items: center; padding: 7px 0; font-size: 13px; }
+  .brand-row + .brand-row { border-top: 1px solid var(--border-soft); }
+  .brand-row .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .brand-row .ct, .brand-row .pn { font-family: 'IBM Plex Mono', monospace; font-size: 12px; color: var(--text-muted); text-align: right; white-space: nowrap; }
+  .topic-row { padding: 9px 0; }
+  .topic-row + .topic-row { border-top: 1px solid var(--border-soft); }
+  .topic-row .top { display: grid; grid-template-columns: minmax(100px, 1fr) 70px 70px 1.2fr; gap: 12px; align-items: center; font-size: 13px; }
+  .topic-row .ex { font-size: 12px; color: var(--text-faint); margin-top: 4px; line-height: 1.5; }
+  .topic-btn { background: none; border: none; color: var(--text); font-family: inherit; font-size: 13px; padding: 0; cursor: pointer; text-align: left; border-bottom: 1px solid var(--border); }
+  .topic-btn:hover { color: var(--accent); }
+  .topic-btn.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 500; }
+  @media (max-width: 640px) {
+    .brand-row { grid-template-columns: 1fr 50px 1fr; } .brand-row .pn { display: none; }
+    .topic-row .top { grid-template-columns: 1fr 60px 1fr; } .topic-row .q { display: none; }
+  }
+  .qa-list { list-style: none; margin: 8px 0 0; padding: 0; }
+  .qa-list li { padding: 10px 0; font-size: 13px; line-height: 1.5; }
+  .qa-list li + li { border-top: 1px solid var(--border-soft); }
+  .qa-list .meta { font-size: 11.5px; color: var(--text-faint); margin-top: 3px; }
+  .qa-list .meta a { color: var(--text-muted); text-decoration: none; border-bottom: 1px solid var(--border); }
+  .qa-list .meta a:hover { color: var(--accent); }
+  .score-pill { font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: var(--text-muted); margin-right: 8px; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; color: var(--text); }
+  .chip button { background: none; border: none; color: var(--text-faint); cursor: pointer; padding: 0; font-size: 13px; }
+  .sent { font-size: 11px; font-weight: 500; }
+  .sent.positive { color: var(--pos); }
+  .sent.negative { color: var(--neg); }
+  .sent.neutral, .sent.mixed { color: var(--text-faint); }
+
+  /* Data quality (AI visibility tab). Status colours come from the fixed
+     status palette and always sit next to an icon + a label. */
+  :root { --status-good: #0aac23; --status-warning: #fbb315; --status-critical: #dc3c3d; }
+  .block-head .head-ctrl { margin-left: auto; max-width: 100%; }
+  .block-head select { font-size: 12.5px; max-width: 100%; min-width: 0; }
+  @media (max-width: 520px) { .block-head .head-ctrl { flex-basis: 100%; } .block-head select { width: 100%; } }
+  .dq-status { display: flex; align-items: flex-start; gap: 10px; margin: 2px 0 14px; }
+  .dq-status svg { width: 20px; height: 20px; flex: none; margin-top: 1px; }
+  .dq-status.good svg { color: var(--status-good); }
+  .dq-status.warning svg { color: var(--status-warning); }
+  .dq-status.critical svg { color: var(--status-critical); }
+  .dq-status .what { font-size: 15px; font-weight: 500; color: var(--text); }
+  .dq-status .why { font-size: 12.5px; color: var(--text-muted); margin-top: 2px; line-height: 1.5; }
+  .meter-row { display: grid; grid-template-columns: 130px 1fr 64px; align-items: center; gap: 12px; padding: 7px 0; font-size: 13px; }
+  .meter-row .fig { text-align: right; font-family: 'IBM Plex Mono', monospace; font-size: 12px; color: var(--text-muted); }
+  .meter-row .fig b { color: var(--text); font-weight: 500; }
+  .meter { height: 6px; background: var(--surface-2); border-radius: 3px; overflow: hidden; }
+  .meter > span { display: block; height: 100%; border-radius: 3px; }
+  @media (max-width: 520px) { .meter-row { grid-template-columns: 1fr 64px; } .meter-row .meter { grid-column: 1 / -1; grid-row: 2; } }
+  .dq-others { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border-soft); font-size: 12.5px; color: var(--text-muted); line-height: 1.7; }
+  .dq-others button { background: none; border: none; padding: 0; font: inherit; color: var(--text); border-bottom: 1px dotted var(--text-faint); cursor: pointer; }
+  .dq-others button:hover { color: var(--accent); border-bottom-color: var(--accent); }
+  .dq-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 6px; }
+  .dq-stat { background: var(--surface-2); border-radius: 8px; padding: 8px 10px; }
+  .dq-stat .label { font-size: 11.5px; color: var(--text-muted); }
+  .dq-stat .value { font-size: 20px; font-weight: 500; margin-top: 2px; }
+  .card details.fold summary { padding: 10px 0; }
+  .card details.fold summary:hover { background: none; }
+  .card details.fold summary:hover .s-name { color: var(--accent); }
+  .dq-table { overflow-x: auto; }
+  .dq-table td.query-cell { min-width: 220px; }
+  .dq-note { font-size: 12px; color: var(--text-faint); margin: 10px 0 0; line-height: 1.5; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 </style>
 </head>
 <body>
+<div id="progress" role="progressbar" aria-label="Loading" aria-hidden="true"></div>
 <div class="wrap">
   <header>
     <div>
-      <h1><a href="/">AI visibility</a></h1>
+      <h1><a href="/">Client dashboard</a></h1>
       <div class="nav-links">
         <a href="/reports.html">Weekly reports</a>
         <a href="/upload.html">Upload data</a>
       </div>
     </div>
     <div class="header-controls">
+      <label for="client-select" class="muted" style="font-size:12.5px">Client</label>
       <select id="client-select"><option>Loading clients…</option></select>
     </div>
   </header>
   <div id="data-banner"><span class="dot"></span><span id="data-banner-text"></span></div>
-  <div id="content"><div class="empty">Loading…</div></div>
+  <nav class="tabs" role="tablist" id="tabs"></nav>
+  <p class="freshness" id="freshness"></p>
+  <main id="content" aria-live="polite" aria-busy="true"><div class="loader-panel"><div class="spinner"></div>Loading…</div></main>
 </div>
 
 <script>
-const PLATFORM_COLORS = {
-  google_ai_mode: '#4C8DFF',
-  chatgpt: '#3ECF8E',
-  perplexity: '#A78BFA',
+// ---------------------------------------------------------------------------
+// Constants & helpers
+// ---------------------------------------------------------------------------
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const C = {
+  s1: css('--series-1'), s2: css('--series-2'), s3: css('--series-3'), other: css('--series-other'),
+  pos: css('--pos'), neg: css('--neg'), mid: css('--mid'), mid2: css('--mid-2'),
+  grid: css('--grid'), surface: css('--surface'), text: css('--text'),
+  muted: css('--text-muted'), faint: css('--text-faint'),
 };
-const PLATFORM_LABELS = {
-  google_ai_mode: 'Google AI Mode',
-  chatgpt: 'ChatGPT',
-  perplexity: 'Perplexity',
+// Platform identity -> fixed categorical slot (validated trio). Color follows
+// the platform, never its rank.
+const PLATFORMS = {
+  google_ai_mode: { label: 'Google AI Mode', color: C.s1 },
+  perplexity: { label: 'Perplexity', color: C.s2 },
+  chatgpt: { label: 'ChatGPT', color: C.s3 },
 };
+const platformColor = p => (PLATFORMS[p] || {}).color || C.other;
+const platformLabel = p => (PLATFORMS[p] || {}).label || String(p || '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
 
-function platformColor(p) { return PLATFORM_COLORS[p] || '#6B7280'; }
-function platformLabel(p) {
-  return PLATFORM_LABELS[p] || p.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
-}
+const TABS = [
+  ['overview', 'Overview'], ['ai', 'AI visibility'], ['search', 'Search'],
+  ['traffic', 'Traffic'], ['research', 'Research'], ['shopify', 'Shopify'],
+];
+
 function escapeHtml(s) {
-  const div = document.createElement('div');
-  div.textContent = s ?? '';
-  return div.innerHTML;
+  // Escapes quotes too, so the result is safe inside attribute values
+  // (href="...", data-*="..."), not just between tags.
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+const q = encodeURIComponent;
+const nf = new Intl.NumberFormat('en-US');
+function fmt(n, digits = 0) {
+  if (n === null || n === undefined || n === '' || Number.isNaN(Number(n))) return '—';
+  n = Number(n);
+  const a = Math.abs(n);
+  if (a >= 1e6) return (n / 1e6).toFixed(a >= 1e7 ? 1 : 2).replace(/\.0+$/, '') + 'M';
+  if (a >= 1e4) return (n / 1e3).toFixed(a >= 1e5 ? 0 : 1).replace(/\.0$/, '') + 'k';
+  return digits ? n.toFixed(digits) : nf.format(Math.round(n));
+}
+const fmtFull = n => (n === null || n === undefined) ? '—' : nf.format(n);
+const money = n => (n === null || n === undefined) ? '—' : '$' + fmt(n);
+function pctDelta(cur, prev) {
+  if (cur == null || prev == null || !Number(prev)) return null;
+  return (Number(cur) - Number(prev)) / Math.abs(Number(prev)) * 100;
+}
+// lowerIsBetter flips the colour (average position: going down is good)
+function deltaHtml(d, { unit = '%', label = '', lowerIsBetter = false, abs = false } = {}) {
+  if (d === null || d === undefined || Number.isNaN(d)) return '';
+  const good = lowerIsBetter ? d < 0 : d > 0;
+  const cls = Math.abs(d) < 0.05 ? 'flat' : (good ? 'up' : 'down');
+  const arrow = d > 0 ? '▲' : d < 0 ? '▼' : '■';
+  const v = abs ? Math.abs(d).toFixed(1) : Math.abs(d).toFixed(1);
+  return `<span class="delta ${cls}">${arrow} ${v}${unit}</span>${label ? ` <span>${label}</span>` : ''}`;
+}
+function monthLabel(iso) {
+  const d = new Date(iso + 'T00:00:00');
+  return d.toLocaleDateString('en-US', { month: 'short' }) + ' ’' + String(d.getFullYear()).slice(2);
+}
+function dayLabel(iso) {
+  const d = new Date(iso + 'T00:00:00');
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
+function periodLabel(p, kind) {
+  return kind === 'monthly' ? monthLabel(p.period_start || p.start) : `${dayLabel(p.period_start || p.start)}–${dayLabel(p.period_end || p.end)}`;
+}
+const isMonthly = p => ((new Date(p.period_end || p.end) - new Date(p.period_start || p.start)) / 864e5) > 6;
+function mentionName(m) {
+  if (m && typeof m === 'object') return m.mention || m.name || m.brand || '';
+  return m ?? '';
 }
 function sourceDomain(entry) {
   const url = (entry && typeof entry === 'object') ? entry.url : entry;
   if (!url) return '';
-  try {
-    const host = new URL(url).hostname.toLowerCase();
-    return host.startsWith('www.') ? host.slice(4) : host;
-  } catch {
-    return '';
-  }
+  try { const h = new URL(url).hostname.toLowerCase(); return h.startsWith('www.') ? h.slice(4) : h; }
+  catch { return ''; }
 }
 function uniqueDomains(sources) {
   const set = new Set();
-  for (const s of (sources || [])) {
-    const d = sourceDomain(s);
-    if (d) set.add(d);
-  }
+  for (const s of (sources || [])) { const d = sourceDomain(s); if (d) set.add(d); }
   return [...set].sort();
 }
+function storeGet(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } }
+function storeSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } }
 
-let chart;
+async function api(path) {
+  const res = await fetch(path);
+  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  return res.json();
+}
+
+// ---------------------------------------------------------------------------
+// Charts: thin marks, hairline grid, one y-axis, hover tooltip, legend for
+// >= 2 series plus end-of-line labels, and a table-view twin for each chart.
+// ---------------------------------------------------------------------------
+const charts = {};
+const pendingCharts = [];
+Chart.defaults.font.family = "'IBM Plex Sans', sans-serif";
+Chart.defaults.color = C.faint;
+
+const endLabels = {
+  id: 'endLabels',
+  afterDatasetsDraw(chart, _a, opts) {
+    if (!opts || !opts.enabled) return;
+    const { ctx } = chart;
+    ctx.save();
+    ctx.font = "500 11px 'IBM Plex Sans', sans-serif";
+    ctx.textBaseline = 'middle';
+    chart.data.datasets.forEach((ds, i) => {
+      const meta = chart.getDatasetMeta(i);
+      if (meta.hidden) return;
+      let idx = ds.data.length - 1;
+      while (idx >= 0 && (ds.data[idx] === null || ds.data[idx] === undefined)) idx--;
+      const pt = meta.data[idx];
+      if (!pt) return;
+      ctx.fillStyle = C.muted;
+      ctx.textAlign = 'right';
+      ctx.fillText(ds.label, pt.x - 6, pt.y - 10);
+    });
+    ctx.restore();
+  },
+};
+
+function chartCard({ id, title, hint = '', labels, series, type = 'line', stacked = false,
+                     yFmt = v => fmt(v), note = '', short = false, yMin }) {
+  const legend = series.length >= 2
+    ? `<div class="legend">${series.map(s => `<span><span class="sw" style="background:${s.color}"></span>${escapeHtml(s.name)}</span>`).join('')}</div>`
+    : '';
+  const table = `<table><thead><tr><th>Period</th>${series.map(s => `<th class="num">${escapeHtml(s.name)}</th>`).join('')}</tr></thead>
+    <tbody>${labels.map((l, i) => `<tr><td class="date">${escapeHtml(l)}</td>${series.map(s => `<td class="num">${s.data[i] === null || s.data[i] === undefined ? '—' : escapeHtml(Number.isInteger(Number(s.data[i])) ? nf.format(s.data[i]) : yFmt(s.data[i]))}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+  pendingCharts.push({ id, labels, series, type, stacked, yFmt, yMin });
+  return `
+    <div class="card">
+      ${cardHead(escapeHtml(title), escapeHtml(hint), tableBtn(id))}
+      <div class="chart-wrap${short ? ' short' : ''}"><canvas id="${id}" role="img" aria-label="${escapeHtml(title)}"></canvas></div>
+      ${legend}
+      <div class="table-view" id="tv-${id}">${table}</div>
+      ${note ? `<p class="note">${note}</p>` : ''}
+    </div>`;
+}
+const ICON = {
+  table: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5"/><path d="M1.75 6.25h12.5M1.75 9.75h12.5M6.25 6.25v7"/></svg>',
+  chart: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 13.5h12"/><path d="M3 10.5l3.2-3.6 2.6 2.2L13 4"/></svg>',
+  arrow: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4"/></svg>',
+  retry: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.5V5h-2.5"/></svg>',
+};
+function tableBtn(id) {
+  return `<button class="card-btn" id="tb-${id}" aria-pressed="false" aria-controls="tv-${id}" title="Show these numbers as a table" onclick="toggleTable('${id}')">${ICON.table}<span>Table</span></button>`;
+}
+function linkBtn(label, onclick, title = '') {
+  return `<button class="card-btn" onclick="${onclick}"${title ? ` title="${escapeHtml(title)}"` : ''}><span>${label}</span>${ICON.arrow}</button>`;
+}
+function cardHead(title, sub = '', btn = '') {
+  return `<div class="card-head"><div class="card-title"><h3>${title}</h3>${sub ? `<p class="card-sub">${sub}</p>` : ''}</div>${btn}</div>`;
+}
+function toggleTable(id) {
+  const btn = document.getElementById('tb-' + id);
+  const card = btn?.closest('.card');
+  if (!card) return;
+  const on = card.classList.toggle('show-table');
+  btn.setAttribute('aria-pressed', String(on));
+  btn.title = on ? 'Back to the chart' : 'Show these numbers as a table';
+  btn.innerHTML = on ? `${ICON.chart}<span>Chart</span>` : `${ICON.table}<span>Table</span>`;
+}
+
+function drawCharts() {
+  while (pendingCharts.length) {
+    const c = pendingCharts.shift();
+    const el = document.getElementById(c.id);
+    if (!el) continue;
+    if (charts[c.id]) charts[c.id].destroy();
+    const isLine = c.type === 'line';
+    charts[c.id] = new Chart(el, {
+      type: c.type,
+      data: {
+        labels: c.labels,
+        datasets: c.series.map(s => isLine ? {
+          label: s.name, data: s.data, borderColor: s.color, backgroundColor: s.color,
+          borderWidth: 2, pointRadius: s.data.length <= 2 ? 3 : 0, pointHoverRadius: 4,
+          pointHoverBorderColor: C.surface, pointHoverBorderWidth: 2, tension: 0.25, spanGaps: false,
+        } : {
+          label: s.name, data: s.data, backgroundColor: s.color,
+          borderColor: C.surface, borderWidth: c.stacked ? { top: 2 } : 0,
+          borderRadius: c.stacked ? 0 : 4, borderSkipped: 'bottom',
+          maxBarThickness: 28, categoryPercentage: 0.8, barPercentage: 0.85,
+        }),
+      },
+      options: {
+        responsive: true, maintainAspectRatio: false, animation: false,
+        interaction: { mode: 'index', intersect: false },
+        layout: { padding: { top: 14, right: 4 } },
+        plugins: {
+          legend: { display: false },
+          endLabels: { enabled: isLine && c.series.length >= 2 && c.series.length <= 4 },
+          tooltip: {
+            backgroundColor: '#1d1f24', borderColor: '#2c2f35', borderWidth: 1,
+            titleColor: C.text, bodyColor: C.muted, padding: 10, boxPadding: 4,
+            callbacks: { label: ctx => ` ${ctx.dataset.label}: ${ctx.raw === null ? '—' : c.yFmt(ctx.raw)}` },
+          },
+        },
+        scales: {
+          x: { stacked: c.stacked, grid: { display: false }, border: { color: C.grid },
+               ticks: { color: C.faint, font: { size: 11 }, maxRotation: 0, autoSkipPadding: 12 } },
+          y: { stacked: c.stacked, beginAtZero: c.yMin === undefined, min: c.yMin,
+               grid: { color: C.grid }, border: { display: false },
+               ticks: { color: C.faint, font: { size: 11 }, maxTicksLimit: 5, callback: v => c.yFmt(v) } },
+        },
+      },
+      plugins: [endLabels],
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// State, routing, tabs
+// ---------------------------------------------------------------------------
+const state = {
+  slug: null, tab: 'overview', cache: {},
+  searchKind: storeGet('searchKind', 'monthly'), trafficKind: storeGet('trafficKind', 'monthly'),
+  internal: storeGet('internal', false),
+  gscKind: 'page', gscPeriod: 'latest', aiWeek: null,
+  rq: { search: '', topic: '', platform: '' },
+  rc: { search: '', sentiment: '', about: '', platform: '' },
+};
+let renderSeq = 0;
+let shown = { slug: null, tab: null };   // what #content currently displays
+let busyCount = 0;
+function busy(delta) {
+  busyCount = Math.max(0, busyCount + delta);
+  const on = busyCount > 0;
+  document.getElementById('progress').classList.toggle('on', on);
+  document.getElementById('content').setAttribute('aria-busy', String(on));
+}
+// Each tab's data, keyed the same way everywhere so prefetch and the tab
+// itself share one request (see cached()).
+const L = {
+  overview: () => cached('overview', () => api(`/api/overview?client=${q(state.slug)}`)),
+  summary: () => cached('summary', () => api(`/api/summary?client=${q(state.slug)}`)),
+  queries: () => cached('queries', () => api(`/api/queries?client=${q(state.slug)}`)),
+  mentions: () => cached('mentions', () => api(`/api/mentions?client=${q(state.slug)}`)),
+  topsources: () => cached('topsources', () => api(`/api/top-sources?client=${q(state.slug)}`)),
+  quality: () => cached('quality-' + (state.aiWeek || 'latest'),
+    () => api(`/api/ai-visibility/quality?client=${q(state.slug)}${state.aiWeek ? '&week=' + state.aiWeek : ''}`)),
+  gsc: () => cached('gsc' + (state.internal ? '-i' : ''), () => api(`/api/gsc?client=${q(state.slug)}&internal=${state.internal}`)),
+  ga4: () => cached('ga4', () => api(`/api/ga4?client=${q(state.slug)}`)),
+  rOv: () => cached('r-ov', () => api(`/api/research/overview?client=${q(state.slug)}`)),
+  rTopics: () => cached('r-topics', () => api(`/api/research/topics?client=${q(state.slug)}&limit=12`)),
+  rSources: () => cached('r-sources', () => api(`/api/research/sources?client=${q(state.slug)}&limit=10`)),
+  shopify: () => cached('shopify', () => api(`/api/shopify-report?client=${q(state.slug)}`)),
+};
+const TAB_DATA = {
+  overview: ['overview', 'summary'], ai: ['summary', 'queries', 'mentions', 'topsources', 'quality'],
+  search: ['gsc'], traffic: ['ga4'], research: ['rOv', 'rTopics', 'rSources'], shopify: ['shopify'],
+};
+// After a tab renders, quietly load the other tabs' data one tab at a time
+// (most likely next first), so switching tabs is usually instant. Stops as
+// soon as the client changes.
+let prefetchToken = 0;
+async function prefetchOtherTabs() {
+  const token = ++prefetchToken;
+  const order = ['overview', 'search', 'traffic', 'ai', 'research', 'shopify'].filter(t => t !== state.tab);
+  await new Promise(r => setTimeout(r, 300));
+  for (const t of order) {
+    if (token !== prefetchToken) return;
+    try { await Promise.all(TAB_DATA[t].map(k => L[k]())); } catch { /* the tab will retry when opened */ }
+  }
+}
+
+function cached(key, fn) {
+  const k = `${state.slug}|${key}`;
+  if (!state.cache[k]) state.cache[k] = fn().catch(e => { delete state.cache[k]; throw e; });
+  return state.cache[k];
+}
+
+function readHash() {
+  const [slug, tab] = decodeURIComponent(location.hash.slice(1)).split('/');
+  return { slug: slug || null, tab: TABS.some(t => t[0] === tab) ? tab : null };
+}
+function writeHash() { history.replaceState(null, '', `#${q(state.slug)}/${state.tab}`); }
+
+function renderTabs() {
+  document.getElementById('tabs').innerHTML = TABS.map(([id, label]) =>
+    `<button class="tab" role="tab" aria-selected="${state.tab === id}" onclick="setTab('${id}')">${label}</button>`).join('');
+}
+function setTab(tab) { state.tab = tab; writeHash(); renderTabs(); render(); }
+function setClient(slug) {
+  state.slug = slug; state.gscPeriod = 'latest';
+  state.rq = { search: '', topic: '', platform: '' };
+  state.rc = { search: '', sentiment: '', about: '', platform: '' };
+  writeHash(); renderFreshness(); render();
+}
 
 async function loadClients() {
-  const res = await fetch('/api/clients');
-  const clients = await res.json();
+  const clients = await api('/api/clients');
   const select = document.getElementById('client-select');
   if (!clients.length) {
     select.innerHTML = '<option>No clients yet</option>';
-    document.getElementById('content').innerHTML = '<div class="empty">No clients loaded yet - run ingest_ai_visibility.py first.</div>';
+    document.getElementById('content').innerHTML = '<div class="empty">No clients loaded yet.</div>';
     return;
   }
-  select.innerHTML = clients.map(c => `<option value="${c.slug}">${c.name}</option>`).join('');
-  select.addEventListener('change', () => loadClient(select.value));
-  loadClient(select.value);
+  select.innerHTML = clients.map(c => `<option value="${escapeHtml(c.slug)}">${escapeHtml(c.name)}</option>`).join('');
+  const h = readHash();
+  state.slug = clients.some(c => c.slug === h.slug) ? h.slug : clients[0].slug;
+  state.tab = h.tab || 'overview';
+  select.value = state.slug;
+  select.addEventListener('change', () => setClient(select.value));
+  writeHash(); renderTabs(); renderFreshness(); render();
 }
 
-/* Asymmetric summary: best platform gets the hero numeral, the rest
-   are compact rows with a hairline score bar. */
-function summaryHtml(summary) {
+async function renderFreshness() {
+  const el = document.getElementById('freshness');
+  el.textContent = '';
+  try {
+    const o = await L.overview();
+    const f = o.freshness, now = Date.now();
+    const part = (label, iso) => {
+      if (!iso) return `${label} <b>—</b>`;
+      const days = Math.round((now - new Date(iso)) / 864e5);
+      return `${label} <b class="${days > 14 ? 'stale' : ''}">${String(iso).slice(0, 10)}</b>`;
+    };
+    el.innerHTML = 'Data through: ' + [part('AI visibility', f.ai_visibility), part('Search', f.gsc),
+      part('Traffic', f.ga4), part('Research fetched', f.research)].join(' · ');
+  } catch { /* freshness is a nicety */ }
+}
+
+async function render() {
+  const seq = ++renderSeq;
+  const content = document.getElementById('content');
+  const switching = shown.slug !== state.slug || shown.tab !== state.tab;
+  let slowTimer;
+  if (switching) {
+    // New tab or client: replace the old view straight away so it never looks stuck.
+    const label = (TABS.find(t => t[0] === state.tab) || [, ''])[1];
+    const name = document.getElementById('client-select').selectedOptions[0]?.text || '';
+    content.classList.remove('loading');
+    content.innerHTML = `<div class="loader-panel"><div class="spinner"></div>Loading ${escapeHtml(label)}${name ? ' for ' + escapeHtml(name) : ''}…<span class="slow">Still working — this one queries a lot of data.</span></div>`;
+    slowTimer = setTimeout(() => content.querySelector('.slow')?.classList.add('show'), 4000);
+  } else {
+    content.classList.add('loading');   // same tab, new filter: keep it visible, dimmed
+  }
+  busy(+1);
+  try {
+    const html = await ({
+      overview: overviewTab, ai: aiTab, search: searchTab, traffic: trafficTab,
+      research: researchTab, shopify: shopifyTab,
+    }[state.tab])();
+    if (seq !== renderSeq) return;  // a newer click won
+    // drop the previous tab's charts; this tab's configs are already queued
+    for (const k of Object.keys(charts)) { charts[k].destroy(); delete charts[k]; }
+    content.innerHTML = html;
+    shown = { slug: state.slug, tab: state.tab };
+    drawCharts();
+    afterRender[state.tab]?.();
+    prefetchOtherTabs();
+  } catch (e) {
+    if (seq !== renderSeq) return;
+    pendingCharts.length = 0;
+    shown = { slug: null, tab: null };
+    content.innerHTML = `<div class="empty">Couldn't load this tab: ${escapeHtml(e.message)} <br><br><button class="card-btn" onclick="render()">${ICON.retry}<span>Try again</span></button></div>`;
+  } finally {
+    clearTimeout(slowTimer);
+    busy(-1);
+    if (seq === renderSeq) content.classList.remove('loading');
+  }
+}
+const afterRender = {};
+
+function tile(label, value, sub = '') {
+  return `<div class="tile"><div class="label">${label}</div><div class="value">${value}</div>${sub ? `<div class="sub">${sub}</div>` : ''}</div>`;
+}
+function empty(msg) { return `<section class="block"><div class="inner"><p class="empty">${msg}</p></div></section>`; }
+function segButtons(name, value, options, onclick) {
+  return `<div class="seg" role="group" aria-label="${name}">${options.map(([v, l]) =>
+    `<button aria-pressed="${value === v}" onclick="${onclick}('${v}')">${l}</button>`).join('')}</div>`;
+}
+
+// ---------------------------------------------------------------------------
+// Overview
+// ---------------------------------------------------------------------------
+async function overviewTab() {
+  const [o, summary] = await Promise.all([L.overview(), L.summary()]);
+  const ai = o.ai_weeks.filter(w => w.score !== null);
+  const aiCur = ai[ai.length - 1], aiPrev = ai[ai.length - 2];
+  const g = o.gsc_months, gCur = g[g.length - 1], gPrev = g[g.length - 2];
+  const t = o.ga4_latest, tPrev = o.ga4_previous;
+  const r = o.research;
+
+  const tiles = [
+    tile('AI visibility score', aiCur ? aiCur.score.toFixed(1) : '—',
+      aiCur ? `${deltaHtml(aiPrev ? aiCur.score - aiPrev.score : null, { unit: ' pts' })} week of ${dayLabel(aiCur.week)} · ${aiCur.checks} checks` : 'No AI visibility checks yet'),
+    tile('Organic search clicks', gCur ? fmt(gCur.clicks) : '—',
+      gCur ? `${deltaHtml(pctDelta(gCur.clicks, gPrev?.clicks), { label: 'vs ' + (gPrev ? monthLabel(gPrev.start) : '') })}<br>${monthLabel(gCur.start)} · ${fmt(gCur.impressions)} impressions` : 'No Search Console data'),
+    tile('Site sessions', t ? fmt(t.sessions) : '—',
+      t ? `${deltaHtml(pctDelta(t.sessions, tPrev?.sessions), { label: 'vs ' + (tPrev ? monthLabel(tPrev.start) : '') })}<br>${monthLabel(t.start)} · ${fmt(t.ai_sessions)} from AI assistants` : 'No GA4 data'),
+    tile('Audience questions', r.questions ? fmt(r.questions) : '—',
+      r.comments ? `from ${fmt(r.comments)} Reddit / YouTube comments${r.top_competitor ? `<br>Most-discussed: ${escapeHtml(r.top_competitor.brand)} (${fmt(r.top_competitor.mentions)})` : ''}` : 'No research data'),
+  ].join('');
+
+  const cards = [];
+  if (ai.length) cards.push(chartCard({ id: 'ov-ai', title: 'AI visibility score', hint: 'weekly average, all platforms',
+    labels: ai.map(w => dayLabel(w.week)), series: [{ name: 'Score', color: C.s1, data: ai.map(w => w.score) }],
+    yFmt: v => Number(v).toFixed(0), short: true }));
+  if (g.length) cards.push(chartCard({ id: 'ov-gsc', title: 'Organic search clicks', hint: 'monthly',
+    labels: g.map(m => monthLabel(m.start)), series: [{ name: 'Clicks', color: C.s1, data: g.map(m => m.clicks) }], short: true }));
+  if (o.ga4_months.length) {
+    const inv = o.ga4_months.filter(m => m.invalid).map(m => monthLabel(m.start));
+    cards.push(chartCard({ id: 'ov-ga4', title: 'Site sessions', hint: 'monthly',
+      labels: o.ga4_months.map(m => monthLabel(m.start)),
+      series: [{ name: 'Sessions', color: C.s1, data: o.ga4_months.map(m => m.invalid ? null : m.sessions) }], short: true,
+      note: inv.length ? `Not plotted: ${inv.join(', ')} — marked invalid in the source (tracking gap).` : '' }));
+  }
+  if (summary.length) cards.push(`<div class="card">${cardHead('AI visibility by platform', 'average score, all checks', linkBtn('Details', "setTab('ai')", 'Open the AI visibility tab'))}${platformRows(summary)}</div>`);
+
+  return `<div class="tiles">${tiles}</div>
+    ${cards.length ? `<section class="block"><div class="grid-2">${cards.join('')}</div></section>` : empty('No data yet for this client.')}`;
+}
+function platformRows(summary) {
+  return summary.map(s => {
+    const pct = Math.max(0, Math.min(100, s.avg_visibility_score ?? 0));
+    return `<div class="summary-row" style="padding:10px 0;grid-template-columns:130px 1fr 50px">
+      <span><span class="swatch" style="background:${platformColor(s.platform)}"></span>${platformLabel(s.platform)}</span>
+      <span class="bar-track"><span class="bar-fill" style="display:block;width:${pct}%;background:${platformColor(s.platform)}"></span></span>
+      <span class="score">${s.avg_visibility_score ?? '—'}</span></div>`;
+  }).join('');
+}
+
+// ---------------------------------------------------------------------------
+// AI visibility (existing view, kept)
+// ---------------------------------------------------------------------------
+async function aiTab() {
+  const [summary, queries, mentions, topSources, quality] = await Promise.all([L.summary(), L.queries(), L.mentions(), L.topsources(), L.quality()]);
+  if (!summary.length) return empty('No AI visibility data yet for this client.');
   const ranked = [...summary].sort((a, b) => (b.avg_visibility_score ?? 0) - (a.avg_visibility_score ?? 0));
   const [best, ...rest] = ranked;
-  const bestColor = platformColor(best.platform);
-
-  const rows = rest.map(s => {
-    const color = platformColor(s.platform);
+  const restRows = rest.map(s => {
     const pct = Math.max(0, Math.min(100, s.avg_visibility_score ?? 0));
-    return `
-    <div class="summary-row">
-      <span class="platform">${platformLabel(s.platform)}</span>
-      <span class="bar-track"><span class="bar-fill" style="width:${pct}%;background:${color}"></span></span>
+    return `<div class="summary-row">
+      <span><span class="swatch" style="background:${platformColor(s.platform)}"></span>${platformLabel(s.platform)}</span>
+      <span class="bar-track"><span class="bar-fill" style="display:block;width:${pct}%;background:${platformColor(s.platform)}"></span></span>
       <span class="score">${s.avg_visibility_score ?? '—'}</span>
-      <span class="q">${s.queries_tested} queries</span>
-    </div>`;
+      <span class="q">${s.queries_tested} queries</span></div>`;
   }).join('');
-
-  return `
-  <div class="summary">
-    <div class="summary-hero">
-      <p class="platform">${platformLabel(best.platform)}</p>
-      <div class="big-score" style="color:${bestColor}">${best.avg_visibility_score ?? '—'}</div>
-      <p class="of">out of 100 visibility</p>
-      <p class="note">Avg position ${best.avg_brand_position ?? '—'} across ${best.queries_tested} queries. ${best.presence_rate ?? '—'}% of answers mentioned the brand.</p>
-    </div>
-    <div class="summary-rows">${rows}</div>
-  </div>`;
-}
-
-function rankList(items, emptyMessage) {
-  if (!items.length) return `<p class="list-empty">${emptyMessage}</p>`;
-  return `<ol class="rank-list">${items.map((m, i) => `
-    <li>
-      <span class="n">${i + 1}</span>
-      <span class="name">${escapeHtml(m.name)}</span>
-      <span class="count">${m.count}</span>
-    </li>`).join('')}</ol>`;
-}
-
-function aiVisibilityHtml(summary, queries, mentions, topSources) {
-  if (!summary.length) {
-    return `<section class="block"><div class="inner"><p class="empty">No AI visibility data yet for this client.</p></div></section>`;
-  }
-
-  const mentionsHtml = rankList(mentions, 'No other brands showed up alongside this client yet.');
-  const sourcesHtml = rankList(topSources, 'No sources captured yet for this client.');
-
-  const rows = queries.map((q, i) => {
-    const domains = uniqueDomains(q.sources);
+  const rows = queries.map((qq, i) => {
+    const domains = uniqueDomains(qq.sources);
+    const ments = (qq.mentions || []).map(mentionName).filter(Boolean);
     return `
-    <tr class="row" onclick="toggleDetail(${i})">
-      <td><span class="plat" style="color:${platformColor(q.platform)}">${platformLabel(q.platform)}</span></td>
-      <td class="date">${q.check_date}</td>
-      <td class="query-cell">${escapeHtml(q.query_text)}</td>
-      <td class="num">${q.visibility_score ?? '—'}</td>
-      <td class="num">${q.brand_position ?? '—'} / ${q.total_brands ?? '—'}</td>
+    <tr class="row" onclick="document.getElementById('detail-${i}').classList.toggle('open')">
+      <td><span class="plat"><span class="swatch" style="background:${platformColor(qq.platform)}"></span>${platformLabel(qq.platform)}</span></td>
+      <td class="date">${qq.check_date}</td>
+      <td class="query-cell">${escapeHtml(qq.query_text)}</td>
+      <td class="num">${qq.visibility_score ?? '—'}</td>
+      <td class="num">${qq.brand_position ?? '—'} / ${qq.total_brands ?? '—'}</td>
     </tr>
-    <tr class="detail" id="detail-${i}">
-      <td colspan="5">
-        ${q.mentions && q.mentions.length ? `<section><h4>Mentioned</h4>${q.mentions.map(m => `<span class="tag">${escapeHtml(m)}</span>`).join('')}</section>` : ''}
-        ${domains.length ? `<section><h4>Cited sources</h4>${domains.map(d => `<span class="tag">${escapeHtml(d)}</span>`).join('')}</section>` : ''}
-        ${q.related_queries && q.related_queries.length ? `<section><h4>Related queries</h4>${q.related_queries.map(rq => `<span class="tag">${escapeHtml(rq)}</span>`).join('')}</section>` : ''}
-        ${q.raw_output ? `<section><h4>Raw response</h4>${escapeHtml(q.raw_output)}</section>` : ''}
-      </td>
-    </tr>
-  `;
+    <tr class="detail" id="detail-${i}"><td colspan="5">
+      ${ments.length ? `<section><h4>Mentioned</h4>${ments.map(m => `<span class="tag">${escapeHtml(m)}</span>`).join('')}</section>` : ''}
+      ${domains.length ? `<section><h4>Cited sources</h4>${domains.map(d => `<span class="tag">${escapeHtml(d)}</span>`).join('')}</section>` : ''}
+      ${qq.related_queries && qq.related_queries.length ? `<section><h4>Related queries</h4>${qq.related_queries.map(rq => `<span class="tag">${escapeHtml(rq)}</span>`).join('')}</section>` : ''}
+      ${qq.raw_output ? `<section><h4>Raw response</h4>${escapeHtml(qq.raw_output)}</section>` : ''}
+    </td></tr>`;
+  }).join('');
+  const rankList = (items, msg) => items.length ? `<ol class="rank-list">${items.map((m, i) =>
+    `<li><span class="n">${i + 1}</span><span class="name">${escapeHtml(m.name)}</span><span class="count">${m.count}</span></li>`).join('')}</ol>` : `<p class="list-empty">${msg}</p>`;
+
+  return `
+    <div class="summary">
+      <div class="summary-hero">
+        <p class="platform"><span class="swatch" style="background:${platformColor(best.platform)}"></span>${platformLabel(best.platform)} · best platform</p>
+        <div class="big-score">${best.avg_visibility_score ?? '—'}</div>
+        <p class="of">out of 100 visibility</p>
+        <p class="note">Avg position ${best.avg_brand_position ?? '—'} across ${best.queries_tested} queries. ${best.presence_rate ?? '—'}% of answers mentioned the brand.</p>
+      </div>
+      <div class="summary-rows">${restRows}</div>
+    </div>
+    ${qualityBlock(quality)}
+    <section class="block"><div class="grid-2">
+      ${chartCard({ id: 'ai-plat', title: 'Score by platform', hint: 'average, 0–100', type: 'bar',
+        labels: summary.map(s => platformLabel(s.platform)),
+        series: [{ name: 'Score', color: C.s1, data: summary.map(s => s.avg_visibility_score) }],
+        yFmt: v => Number(v).toFixed(0), short: true })}
+      <div class="card">${cardHead('Mentioned alongside', 'other brands in the same answers')}
+        ${rankList(mentions, 'No other brands showed up alongside this client yet.')}</div>
+    </div></section>
+    <section class="block">
+      <div class="block-head"><h2>Most cited sources</h2><span class="hint">domains the AI cited most, across all answers</span></div>
+      <div class="inner" style="padding: 4px 20px 12px">${rankList(topSources, 'No sources captured yet for this client.')}</div>
+    </section>
+    <section class="block">
+      <div class="block-head"><h2>Queries tested</h2><span class="hint">click a query to expand the full response</span></div>
+      <div class="inner">${queries.length ? `
+        <details class="fold" open><summary><span class="s-name">All queries</span><span class="section-meta">${queries.length} quer${queries.length === 1 ? 'y' : 'ies'}</span></summary>
+          <div style="overflow-x:auto"><table><thead><tr><th>Platform</th><th>Date</th><th>Query</th><th>Score</th><th>Position</th></tr></thead><tbody>${rows}</tbody></table></div>
+        </details>` : '<p class="list-empty" style="padding:14px 18px">No queries tested yet.</p>'}</div>
+    </section>`;
+}
+
+// ---------------------------------------------------------------------------
+// AI visibility: data quality of one week's run
+// ---------------------------------------------------------------------------
+const STATUS_ICON = {
+  good: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M6.5 10.2l2.3 2.3 4.7-4.9"/></svg>',
+  warning: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 2.8l7.6 13.4H2.4z"/><path d="M10 8v3.6M10 14.2v.1"/></svg>',
+  critical: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M7.2 7.2l5.6 5.6M12.8 7.2l-5.6 5.6"/></svg>',
+};
+const FLAG_LABELS = {
+  clarifying_question: 'AI asked a question instead of answering',
+  short_output: 'Very short answer (under 300 characters)',
+  mentions_capped: 'More brands found than the 10 stored',
+  score_without_position: 'Score but no brand position',
+  position_without_score: 'Brand position but a score of 0',
+  position_gt_total: 'Position higher than the brand count',
+  empty_response: 'Empty answer',
+};
+const REJECT_LABELS = {
+  empty_response: 'Empty answer', placeholder: 'Placeholder text, not an answer',
+  api_error_json: 'API error instead of an answer', api_error_text: 'API error instead of an answer',
+  google_signin_wall: 'Google sign-in message', response_too_short: 'Answer too short',
+  unknown_client: 'Unknown client name', removed_client: 'Removed client',
+  unknown_platform: 'Unknown platform', date_in_future: 'Date in the future', date_too_old: 'Date too old',
+};
+const PLATFORM_ORDER = ['chatgpt', 'perplexity', 'google_ai_mode'];
+function setAiWeek(w) { state.aiWeek = w || null; render(); }
+function jumpClient(slug) { document.getElementById('client-select').value = slug; setClient(slug); }
+
+function qualityBlock(d) {
+  const exp = d.expected_per_platform;
+  const got = PLATFORM_ORDER.reduce((n, p) => n + (d.per_platform[p] || 0), 0);
+  const total = exp * PLATFORM_ORDER.length;
+  const weekName = `week of ${dayLabel(d.week_start)}`;
+
+  let status;
+  if (!d.has_checks) {
+    status = ['critical', 'No checks', `Nothing has arrived for this client for the ${weekName}.`];
+  } else if (d.missing.length) {
+    status = ['warning', `${d.missing.length} check${d.missing.length === 1 ? '' : 's'} missing`,
+      `${got} of ${total} received: ${exp} queries × ${PLATFORM_ORDER.length} platforms. Re-run the missing ones below.`];
+  } else {
+    status = ['good', 'Complete', `All ${total} checks received: ${exp} queries × ${PLATFORM_ORDER.length} platforms.`];
+  }
+  if (d.rejects.length) status[2] += ` ${d.rejects.length} row${d.rejects.length === 1 ? ' was' : 's were'} refused by the database.`;
+
+  const meters = PLATFORM_ORDER.map(p => {
+    const n = d.per_platform[p] || 0;
+    const pct = exp ? Math.min(100, n / exp * 100) : 0;
+    return `<div class="meter-row">
+      <span><span class="swatch" style="background:${platformColor(p)}"></span>${platformLabel(p)}</span>
+      <span class="meter" role="img" aria-label="${platformLabel(p)}: ${n} of ${exp} checks"><span style="width:${pct}%;background:${platformColor(p)}"></span></span>
+      <span class="fig"><b>${n}</b> / ${exp}</span></div>`;
   }).join('');
 
-  return `
-    ${summaryHtml(summary)}
-    <section class="block">
-      <div class="pair inner">
-        <div>
-          <p class="mini-head">Score by platform</p>
-          <div class="chart-box"><canvas id="chart"></canvas></div>
+  const a = d.all_clients;
+  const others = !a.total ? '' : `<div class="dq-others">
+    ${a.complete === a.total ? `All clients: <b>${a.complete} of ${a.total}</b> complete.`
+      : `All clients: <b>${a.complete} of ${a.total}</b> complete. Missing checks: ${a.incomplete.map(c =>
+        `<button onclick="jumpClient('${escapeHtml(c.slug)}')" title="Open ${escapeHtml(c.client)}">${escapeHtml(c.client)}</button> (${c.missing})`).join(', ')}.`}
+    ${a.absent.length ? `<br>No checks at all: ${a.absent.map(c =>
+        `<button onclick="jumpClient('${escapeHtml(c.slug)}')">${escapeHtml(c.name)}</button>`).join(', ')}.` : ''}
+  </div>`;
+
+  // flagged rows grouped by flag
+  const byFlag = {};
+  for (const r of d.flagged) for (const f of r.quality_flags) (byFlag[f] ||= []).push(r);
+  const flagFolds = Object.entries(byFlag).sort((x, y) => y[1].length - x[1].length).map(([f, rows]) => `
+    <details class="fold"><summary><span class="s-name">${escapeHtml(FLAG_LABELS[f] || f)}</span><span class="section-meta">${rows.length}</span></summary>
+      <div class="dq-table"><table><thead><tr><th>Platform</th><th>Query</th><th class="num">Score</th><th class="num">Position</th></tr></thead><tbody>
+      ${rows.map(r => `<tr><td><span class="plat"><span class="swatch" style="background:${platformColor(r.platform)}"></span>${platformLabel(r.platform)}</span></td>
+        <td class="query-cell">${escapeHtml(r.query_text)}</td><td class="num">${r.visibility_score ?? '—'}</td>
+        <td class="num">${r.brand_position ?? '—'} / ${r.total_brands ?? '—'}</td></tr>`).join('')}
+      </tbody></table></div></details>`).join('');
+
+  const missingFold = d.missing.length ? `
+    <details class="fold" open><summary><span class="s-name">Missing checks</span><span class="section-meta">${d.missing.length}</span></summary>
+      <div class="dq-table"><table><thead><tr><th>Platform</th><th>Query</th><th>Last attempt</th></tr></thead><tbody>
+      ${d.missing.map(m => `<tr><td><span class="plat"><span class="swatch" style="background:${platformColor(m.platform)}"></span>${platformLabel(m.platform)}</span></td>
+        <td class="query-cell">${escapeHtml(m.query_text)}</td>
+        <td>${m.last_reject ? `Refused: ${escapeHtml(REJECT_LABELS[m.last_reject.reason] || m.last_reject.reason)}` : 'Never arrived'}</td></tr>`).join('')}
+      </tbody></table></div></details>` : '';
+
+  const rejectFold = d.rejects.length ? `
+    <details class="fold"><summary><span class="s-name">Refused by the database</span><span class="section-meta">${d.rejects.length}</span></summary>
+      <div class="dq-table"><table><thead><tr><th>When</th><th>Platform</th><th>Query</th><th>Reason</th></tr></thead><tbody>
+      ${d.rejects.map(r => `<tr><td class="date">${escapeHtml(fmtWhen(r.received_at))}</td>
+        <td>${platformLabel(r.platform)}</td><td class="query-cell">${escapeHtml(r.query_text || '')}</td>
+        <td title="${escapeHtml(r.detail || '')}">${escapeHtml(REJECT_LABELS[r.reason] || r.reason)}</td></tr>`).join('')}
+      </tbody></table></div></details>` : '';
+
+  const flaggedRows = d.flagged.length;
+  const noFlagsYet = d.flags_since && d.week_end < d.flags_since;
+  const nothing = !missingFold && !rejectFold && !flagFolds;
+  const weekOpts = d.weeks.map((w, i) => `<option value="${i ? w : ''}"${(state.aiWeek || d.weeks[0]) === w ? ' selected' : ''}>Week of ${dayLabel(w)}${i ? '' : ' (latest)'}</option>`).join('');
+
+  return `<section class="block" id="data-quality">
+    <div class="block-head"><h2>Data quality</h2><span class="hint">${dayLabel(d.week_start)} – ${dayLabel(d.week_end)}</span>
+      <span class="head-ctrl"><label class="sr-only" for="dq-week">Week</label><select id="dq-week" onchange="setAiWeek(this.value)">${weekOpts}</select></span></div>
+    <div class="grid-2">
+      <div class="card">
+        ${cardHead('Run status', 'checks received per platform')}
+        <div class="dq-status ${status[0]}">${STATUS_ICON[status[0]]}<div><div class="what">${status[1]}</div><div class="why">${status[2]}</div></div></div>
+        ${meters}
+        ${others}
+      </div>
+      <div class="card">
+        ${cardHead('Checks to look at', 'missing, refused and flagged rows')}
+        <div class="dq-stats">
+          <div class="dq-stat"><div class="label">Missing</div><div class="value">${d.missing.length}</div></div>
+          <div class="dq-stat"><div class="label">Refused</div><div class="value">${d.rejects.length}</div></div>
+          <div class="dq-stat"><div class="label">Flagged rows</div><div class="value">${noFlagsYet ? '—' : flaggedRows}</div></div>
         </div>
-        <div>
-          <p class="mini-head">Mentioned alongside</p>
-          ${mentionsHtml}
-        </div>
+        ${missingFold}${rejectFold}${flagFolds}
+        ${nothing ? `<p class="list-empty">${noFlagsYet ? 'Nothing missing or refused.' : 'Nothing to look at — every check arrived and none was flagged.'}</p>` : ''}
+        ${noFlagsYet ? `<p class="dq-note">Quality flags are recorded from the week of ${dayLabel(d.flags_since)} onwards, so earlier weeks show none.</p>` : ''}
       </div>
-    </section>
+    </div>
+  </section>`;
+}
+
+// ---------------------------------------------------------------------------
+// Search (GSC)
+// ---------------------------------------------------------------------------
+const GSC_KINDS = [
+  ['page', 'Top pages'], ['query_nonbranded', 'Non-branded queries'], ['query_branded', 'Branded queries'],
+  ['country', 'Countries'], ['device', 'Devices'], ['search_appearance', 'Search appearance'],
+  ['ai_features_page', 'AI Overview pages'], ['ai_features_country', 'AI Overview countries'],
+  ['ai_features_device', 'AI Overview devices'],
+];
+function setSearchKind(k) { state.searchKind = k; storeSet('searchKind', k); state.gscPeriod = 'latest'; render(); }
+function setInternal(v) { state.internal = v; storeSet('internal', v); if (!v && state.gscKind === 'query_concern') state.gscKind = 'page'; render(); }
+function setGscKind(k) { state.gscKind = k; refreshBreakdown(); }
+function setGscPeriod(p) { state.gscPeriod = p; refreshBreakdown(); }
+
+async function searchTab() {
+  const data = await L.gsc();
+  const kind = state.searchKind;
+  const head = `<div class="filter-row">
+      ${segButtons('Period', kind, [['monthly', 'Monthly'], ['weekly', 'Weekly']], 'setSearchKind')}
+      <span class="spacer"></span>
+      <label class="check"><input type="checkbox" ${state.internal ? 'checked' : ''} onchange="setInternal(this.checked)"> Show internal-only concern queries</label>
+    </div>`;
+  const ps = (data.periods || []).filter(p => p.period_kind === kind);
+  if (!ps.length) return head + empty(data.note || `No ${kind} Search Console data for this client${(data.periods || []).length ? ' — try the other period' : ' (GSC access may still be pending)'}.`);
+  const cur = ps[ps.length - 1], prev = ps[ps.length - 2];
+  const prevLbl = prev ? 'vs ' + periodLabel(prev, kind) : '';
+  const labels = ps.map(p => periodLabel(p, kind));
+  const tiles = [
+    tile('Clicks', fmt(cur.clicks), `${deltaHtml(pctDelta(cur.clicks, prev?.clicks), { label: prevLbl })}<br>${periodLabel(cur, kind)}`),
+    tile('Impressions', fmt(cur.impressions), deltaHtml(pctDelta(cur.impressions, prev?.impressions), { label: prevLbl })),
+    tile('Click-through rate', cur.ctr_pct != null ? cur.ctr_pct.toFixed(1) + '%' : '—',
+      prev && cur.ctr_pct != null && prev.ctr_pct != null ? deltaHtml(cur.ctr_pct - prev.ctr_pct, { unit: ' pts', label: prevLbl }) : ''),
+    tile('Average position', cur.avg_position != null ? cur.avg_position.toFixed(1) : '—',
+      prev && cur.avg_position != null && prev.avg_position != null ? deltaHtml(cur.avg_position - prev.avg_position, { unit: '', label: prevLbl + ' (lower is better)', lowerIsBetter: true }) : ''),
+  ].join('');
+  const ai = ps.map(p => p.ai_features ? p.ai_features.impressions : null);
+  const partial = ps.filter(p => p.ai_features && p.ai_features.window).map(p => `${periodLabel(p, kind)} covers ${p.ai_features.window.join('–')} only`);
+  const internalBlock = state.internal ? (() => {
+    const it = cur.internal_only && cur.internal_only.branded_concern_totals;
+    return `<div class="warn internal"><b>Internal only</b> — never client-facing without Julian. Concern queries this period:
+      ${it ? `${fmtFull(it.clicks)} clicks, ${fmtFull(it.impressions)} impressions across ${fmtFull(it.query_count)} queries.` : 'none recorded.'}
+      Pick “Concern queries” in the breakdown below to see them.</div>`;
+  })() : '';
+
+  return `${head}<div class="tiles">${tiles}</div>${internalBlock}
+    <section class="block"><div class="grid-2">
+      ${chartCard({ id: 'gsc-clicks', title: 'Clicks from Google search', labels, series: [{ name: 'Clicks', color: C.s1, data: ps.map(p => p.clicks) }] })}
+      ${chartCard({ id: 'gsc-brand', title: 'Branded vs non-branded clicks', hint: 'exported queries only',
+        labels, series: [
+          { name: 'Branded', color: C.s1, data: ps.map(p => p.branded ? p.branded.clicks : null) },
+          { name: 'Non-branded', color: C.s2, data: ps.map(p => p.nonbranded ? p.nonbranded.clicks : null) }],
+        note: 'Split uses the top exported queries (max 1,000 per period); clicks on anonymised queries are in neither line.' })}
+      ${chartCard({ id: 'gsc-ai', title: 'Google AI Overview / AI Mode impressions', labels,
+        series: [{ name: 'Impressions', color: C.s1, data: ai }],
+        note: 'Search Console reports this surface from 2026-05-18; earlier periods have no data.' + (partial.length ? ' ' + escapeHtml(partial.join('; ')) + '.' : '') })}
+      ${chartCard({ id: 'gsc-pos', title: 'Average position', hint: 'lower is better', labels,
+        series: [{ name: 'Position', color: C.s1, data: ps.map(p => p.avg_position) }], yFmt: v => Number(v).toFixed(1), yMin: 0 })}
+    </div></section>
     <section class="block">
-      <div class="block-head">
-        <h2>Most cited sources</h2>
-        <span class="hint">domains the AI cited most, across all answers</span>
+      <div class="block-head"><h2>Breakdown</h2><span class="hint">one slice of one period · top items as exported by the pull</span></div>
+      <div class="filter-row" style="margin-top:0">
+        <select id="gsc-kind" onchange="setGscKind(this.value)" aria-label="Breakdown">
+          ${GSC_KINDS.map(([v, l]) => `<option value="${v}" ${state.gscKind === v ? 'selected' : ''}>${l}</option>`).join('')}
+          ${state.internal ? `<option value="query_concern" ${state.gscKind === 'query_concern' ? 'selected' : ''}>Concern queries (internal only)</option>` : ''}
+        </select>
+        <select id="gsc-period" onchange="setGscPeriod(this.value)" aria-label="Period">
+          ${[...ps].reverse().map((p, i) => `<option value="${i === 0 ? 'latest' : p.period_start}" ${(state.gscPeriod === 'latest' && i === 0) || state.gscPeriod === p.period_start ? 'selected' : ''}>${periodLabel(p, kind)}${i === 0 ? ' (latest)' : ''}</option>`).join('')}
+        </select>
       </div>
-      <div class="inner" style="padding: 4px 20px 12px">${sourcesHtml}</div>
-    </section>
-    <section class="block">
-      <div class="block-head">
-        <h2>Queries tested</h2>
-        <span class="hint">click a query to expand the full response</span>
-      </div>
-      <div class="inner">
-        ${queriesHtml(queries, rows)}
-      </div>
-    </section>
-  `;
-}
-
-/* Queries as an expandable list. Collapsed by default (shows platform,
-   date, query, score); expanding reveals the full AI response detail. */
-function queriesHtml(queries, rows) {
-  if (!queries.length) {
-    return '<p class="list-empty">No queries tested yet for this client.</p>';
-  }
-  return `
-    <details class="queries-details" open>
-      <summary>
-        <span class="s-name">All queries</span>
-        <span class="section-meta">${queries.length} quer${queries.length === 1 ? 'y' : 'ies'}</span>
-      </summary>
-      <div class="queries-body">
-        <table>
-          <thead><tr><th>Platform</th><th>Date</th><th>Query</th><th>Score</th><th>Position</th></tr></thead>
-          <tbody>${rows}</tbody>
-        </table>
-      </div>
-    </details>`;
-}
-
-function renderChart(summary) {
-  if (chart) { chart.destroy(); chart = null; }
-  if (!summary.length) return;
-  chart = new Chart(document.getElementById('chart'), {
-    type: 'bar',
-    data: {
-      labels: summary.map(s => platformLabel(s.platform)),
-      datasets: [{
-        data: summary.map(s => s.avg_visibility_score),
-        backgroundColor: summary.map(s => platformColor(s.platform)),
-        borderRadius: 3,
-        maxBarThickness: 22,
-        barPercentage: 0.6,
-      }],
-    },
-    options: {
-      indexAxis: 'y',
-      responsive: true,
-      maintainAspectRatio: false,
-      plugins: { legend: { display: false } },
-      scales: {
-        x: { min: 0, max: 100, grid: { color: '#1B1D21' }, ticks: { color: '#5A5B61', font: { size: 11 } } },
-        y: { grid: { display: false }, ticks: { color: '#E9E9EC', font: { size: 12.5 } } },
-      },
-    },
-  });
-}
-
-function sectionTable(s) {
-  const cols = s.columns || [];
-  const rows = s.rows || [];
-  return `
-    <details class="section-details" open>
-      <summary><span class="s-name">${escapeHtml(s.section_name)}</span><span class="section-meta">${rows.length} row${rows.length === 1 ? '' : 's'}</span></summary>
-      <div class="table-scroll">
-        <table>
-          <thead><tr>${cols.map(c => `<th>${escapeHtml(c)}</th>`).join('')}</tr></thead>
-          <tbody>${rows.map(r => `<tr>${r.map(v => `<td>${escapeHtml(v)}</td>`).join('')}</tr>`).join('')}</tbody>
-        </table>
-      </div>
-    </details>`;
-}
-
-function shopifyReportHtml(sections) {
-  if (!sections.length) {
-    return `<section class="block">
-      <div class="block-head"><h2>Shopify report</h2></div>
-      <div class="inner"><p class="empty">No Shopify report uploaded yet for this client.</p></div>
+      <div class="card" style="margin-top:10px" id="gsc-breakdown"><p class="list-empty">Loading…</p></div>
     </section>`;
-  }
+}
+afterRender.search = () => { if (document.getElementById('gsc-breakdown')) refreshBreakdown(); };
 
-  // Sections arrive grouped by report_period already (monthly first, then
-  // each weekly period in upload order) - just split on period changes.
+async function refreshBreakdown() {
+  const box = document.getElementById('gsc-breakdown');
+  if (!box) return;
+  box.classList.add('loading'); busy(+1);
+  const kind = state.gscKind, per = state.gscPeriod;
+  try {
+    const d = await cached(`bd|${kind}|${per}|${state.searchKind}|${state.internal}`, () =>
+      api(`/api/gsc-breakdown?client=${q(state.slug)}&kind=${q(kind)}&period=${q(per)}&period_kind=${state.searchKind}&limit=25&internal=${state.internal}`));
+    if (kind !== state.gscKind || per !== state.gscPeriod) return;
+    if (d.error) { box.innerHTML = `<p class="list-empty">${escapeHtml(d.error)}</p>`; return; }
+    const ai = kind.startsWith('ai_features');
+    const rows = d.rows || [];
+    box.innerHTML = `${d.WARNING ? `<div class="warn internal" style="margin-top:0">${escapeHtml(d.WARNING)}</div>` : ''}
+      ${cardHead(escapeHtml((d.description || kind).replace(/^./, ch => ch.toUpperCase())), d.period_start ? `${d.period_start} – ${d.period_end}` : '')}
+      ${rows.length ? `<div style="overflow-x:auto"><table><thead><tr><th>${kind === 'page' || kind === 'ai_features_page' ? 'Page' : kind.startsWith('query') ? 'Query' : 'Item'}</th>
+        ${ai ? '<th class="num">Impressions</th>' : '<th class="num">Clicks</th><th class="num">Impressions</th><th class="num">CTR</th><th class="num">Position</th>'}</tr></thead>
+        <tbody>${rows.map(r => `<tr><td class="wrap-cell">${escapeHtml(r.item)}</td>
+          ${ai ? `<td class="num">${fmtFull(r.impressions)}</td>` : `<td class="num">${fmtFull(r.clicks)}</td><td class="num">${fmtFull(r.impressions)}</td><td class="num">${r.ctr_pct != null ? Number(r.ctr_pct).toFixed(1) + '%' : '—'}</td><td class="num">${r.avg_position != null ? Number(r.avg_position).toFixed(1) : '—'}</td>`}</tr>`).join('')}</tbody></table></div>`
+        : `<p class="list-empty">${escapeHtml(d.note || 'No rows for this breakdown in this period.')}</p>`}
+      ${d.notes ? `<p class="note">${escapeHtml(d.notes.join(' · '))}</p>` : ''}`;
+  } catch (e) {
+    box.innerHTML = `<p class="list-empty">Couldn't load: ${escapeHtml(e.message)}</p>`;
+  } finally { box.classList.remove('loading'); busy(-1); }
+}
+
+// ---------------------------------------------------------------------------
+// Traffic (GA4)
+// ---------------------------------------------------------------------------
+function setTrafficKind(k) { state.trafficKind = k; storeSet('trafficKind', k); render(); }
+const engineName = k => String(k).split(' | ').pop();
+
+async function trafficTab() {
+  const data = await L.ga4();
+  const kind = state.trafficKind;
+  const head = `<div class="filter-row">${segButtons('Period', kind, [['monthly', 'Monthly'], ['weekly', 'Weekly']], 'setTrafficKind')}</div>`;
+  const ps = (data.periods || []).filter(p => p.period_kind === kind);
+  if (!ps.length) return head + empty(data.note || `No ${kind} GA4 data for this client${(data.periods || []).length ? ' — try the other period' : ''}.`);
+  const valid = ps.filter(p => !p.invalid);
+  const cur = valid[valid.length - 1], prev = valid[valid.length - 2];
+  const prevLbl = prev ? 'vs ' + periodLabel(prev, kind) : '';
+  const invalid = ps.filter(p => p.invalid);
+  const notRep = cur && cur.not_reported ? Object.values(cur.not_reported) : [];
+  const revenueNotReported = cur && cur.not_reported && Object.keys(cur.not_reported).some(k => k.endsWith('revenue_usd'));
+  const aiS = p => p.ai_referrals_total ? p.ai_referrals_total.sessions : null;
+
+  const tiles = cur ? [
+    tile('Sessions', fmt(cur.sessions), `${deltaHtml(pctDelta(cur.sessions, prev?.sessions), { label: prevLbl })}<br>${periodLabel(cur, kind)}`),
+    tile('Engaged sessions', fmt(cur.engaged_sessions), cur.sessions ? `${(100 * cur.engaged_sessions / cur.sessions).toFixed(0)}% of sessions` : ''),
+    tile('Key events', fmt(cur.key_events), deltaHtml(pctDelta(cur.key_events, prev?.key_events), { label: prevLbl })),
+    tile('Revenue', revenueNotReported ? 'Not reported' : money(cur.revenue_usd), revenueNotReported ? escapeHtml(notRep[0]) : deltaHtml(pctDelta(cur.revenue_usd, prev?.revenue_usd), { label: prevLbl })),
+    tile('Sessions from AI assistants', fmt(aiS(cur)), `${deltaHtml(pctDelta(aiS(cur), prev && aiS(prev)), { label: prevLbl })}<br>ChatGPT, Perplexity, Gemini…`),
+  ].join('') : '';
+
+  // AI referrals by engine: top 3 engines by total keep their slot; the rest fold into Other.
+  const totals = {};
+  for (const p of valid) for (const [k, v] of Object.entries(p.ai_by_source || {})) {
+    const n = engineName(k); totals[n] = (totals[n] || 0) + (v.sessions || 0);
+  }
+  const top = Object.entries(totals).sort((a, b) => b[1] - a[1]).slice(0, 3).map(e => e[0]);
+  const slotColors = [C.s1, C.s2, C.s3];
+  const bySrc = (p, name) => Object.entries(p.ai_by_source || {}).filter(([k]) => engineName(k) === name).reduce((s, [, v]) => s + (v.sessions || 0), 0);
+  const engineSeries = top.map((name, i) => ({ name, color: slotColors[i], data: valid.map(p => bySrc(p, name)) }));
+  const otherData = valid.map(p => Object.entries(p.ai_by_source || {}).filter(([k]) => !top.includes(engineName(k))).reduce((s, [, v]) => s + (v.sessions || 0), 0));
+  if (otherData.some(v => v > 0)) engineSeries.push({ name: 'Other', color: C.other, data: otherData });
+
+  const why = ((invalid[0] && invalid[0].caveats || []).find(c => /INVALID/i.test(c)) || '')
+    .replace(/^.*?INVALID\s*-\s*/i, '').replace(/\s*\(flag[^)]*\)/i, '').trim() || 'tracking gap';
+  const invNote = invalid.length ? `Not plotted: ${invalid.map(p => periodLabel(p, kind)).join(', ')} — marked invalid in the source: ${escapeHtml(why)}.` : '';
+  const labelsAll = ps.map(p => periodLabel(p, kind));
+  const tableRows = [...ps].reverse().map(p => `<tr>
+      <td class="date">${periodLabel(p, kind)}${p.invalid ? ' <span class="sent negative">invalid</span>' : ''}</td>
+      <td class="num">${fmtFull(p.sessions)}</td><td class="num">${fmtFull(p.engaged_sessions)}</td>
+      <td class="num">${fmtFull(p.key_events)}</td>
+      <td class="num">${p.not_reported && Object.keys(p.not_reported).some(k => k.endsWith('revenue_usd')) ? 'n/r' : money(p.revenue_usd)}</td>
+      <td class="num">${fmtFull(aiS(p))}</td><td class="num">${fmtFull(p.direct ? p.direct.sessions : null)}</td></tr>`).join('');
+
+  return `${head}<div class="tiles">${tiles}</div>
+    ${invalid.length ? `<div class="warn">${invNote}</div>` : ''}
+    <section class="block"><div class="grid-2">
+      ${chartCard({ id: 'ga4-sessions', title: 'Sessions', labels: labelsAll,
+        series: [{ name: 'Sessions', color: C.s1, data: ps.map(p => p.invalid ? null : p.sessions) }] })}
+      ${chartCard({ id: 'ga4-ke', title: 'Key events', labels: labelsAll,
+        series: [{ name: 'Key events', color: C.s1, data: ps.map(p => p.invalid ? null : p.key_events) }] })}
+      ${engineSeries.length ? chartCard({ id: 'ga4-ai', title: 'Sessions from AI assistants, by source', hint: 'stacked', type: 'bar', stacked: true,
+        labels: valid.map(p => periodLabel(p, kind)), series: engineSeries,
+        note: 'Top three sources keep their colour; everything else is grouped as Other. GA4 last-click, so this is a floor.' }) : ''}
+    </div></section>
+    <section class="block">
+      <div class="block-head"><h2>All ${kind} periods</h2></div>
+      <div class="inner" style="overflow-x:auto"><table><thead><tr><th>Period</th><th class="num">Sessions</th><th class="num">Engaged</th><th class="num">Key events</th><th class="num">Revenue</th><th class="num">AI sessions</th><th class="num">Direct</th></tr></thead><tbody>${tableRows}</tbody></table></div>
+    </section>`;
+}
+
+// ---------------------------------------------------------------------------
+// Research (Reddit / YouTube)
+// ---------------------------------------------------------------------------
+function sentimentBar(s, total) {
+  const parts = [['positive', C.pos, 'Positive'], ['neutral', C.mid, 'Neutral'], ['mixed', C.mid2, 'Mixed'], ['negative', C.neg, 'Negative']];
+  return `<div class="seg-bar" role="img" aria-label="Sentiment split">${parts.map(([k, col]) => s[k] ? `<span style="width:${100 * s[k] / total}%;background:${col}" title="${k}: ${fmtFull(s[k])}"></span>` : '').join('')}</div>
+    <div class="seg-legend">${parts.map(([k, col, l]) => `<span><span class="swatch" style="background:${col}"></span>${l} <b>${total ? Math.round(100 * (s[k] || 0) / total) : 0}%</b> <span class="muted">(${fmtFull(s[k] || 0)})</span></span>`).join('')}</div>`;
+}
+function miniPosNeg(pos, neg, total) {
+  const other = Math.max(0, total - pos - neg);
+  return `<div class="seg-bar thin" role="img" aria-label="${pos} positive, ${neg} negative of ${total}">
+    ${pos ? `<span style="width:${100 * pos / total}%;background:${C.pos}"></span>` : ''}
+    ${other ? `<span style="width:${100 * other / total}%;background:${C.mid}"></span>` : ''}
+    ${neg ? `<span style="width:${100 * neg / total}%;background:${C.neg}"></span>` : ''}</div>`;
+}
+
+async function researchTab() {
+  const [ov, topics, sources] = await Promise.all([L.rOv(), L.rTopics(), L.rSources()]);
+  if (ov.note || ov.error) return empty(escapeHtml(ov.note || ov.error));
+  const srcCount = (ov.sources_by_platform || []).reduce((s, p) => s + p.sources, 0);
+  const plat = (ov.sources_by_platform || []).map(p => `${p.platform === 'youtube' ? 'YouTube' : 'Reddit'} ${fmtFull(p.sources)}`).join(' · ');
+  const cov = ov.coverage || {};
+  const sTotal = Object.values(ov.sentiment || {}).reduce((a, b) => a + b, 0);
+  const tiles = [
+    tile('Threads & videos', fmtFull(srcCount), plat),
+    tile('Comments collected', fmt(cov.comments), `${cov.analyzed_pct ?? '—'}% analyzed by the LLM pass`),
+    tile('Questions extracted', fmt(ov.questions_extracted), 'real questions the audience asked'),
+    tile('Top subreddit', ov.top_subreddits && ov.top_subreddits[0] ? 'r/' + escapeHtml(ov.top_subreddits[0].subreddit) : '—',
+      (ov.top_subreddits || []).slice(1, 4).map(s => 'r/' + escapeHtml(s.subreddit)).join(' · ')),
+  ].join('');
+
+  const brands = (ov.most_discussed_brands || []).map(b => `<div class="brand-row">
+      <span class="nm"><button class="topic-btn" data-about="${escapeHtml(b.brand)}" title="Show comments about ${escapeHtml(b.brand)}">${escapeHtml(b.brand)}</button></span>
+      <span class="ct">${fmtFull(b.mentions)}</span>
+      ${miniPosNeg(b.positive, b.negative, b.mentions)}
+      <span class="pn">+${b.positive} / −${b.negative}</span></div>`).join('');
+  const topicRows = (topics.topics || []).map(t => `<div class="topic-row">
+      <div class="top"><span><button class="topic-btn" data-topic="${escapeHtml(t.topic)}" title="Show questions about ${escapeHtml(t.topic)}">${escapeHtml(t.topic)}</button></span>
+        <span class="num">${fmt(t.comments)}</span><span class="num q">${fmt(t.questions)} Qs</span>${miniPosNeg(t.positive, t.negative, t.comments)}</div>
+      ${(t.example_questions || []).length ? `<div class="ex">“${escapeHtml(t.example_questions[0])}”</div>` : ''}</div>`).join('');
+  const srcRows = (sources.sources || []).map(v => `<tr>
+      <td><span class="plat-tag plat-${escapeHtml(v.platform)}">${v.platform === 'youtube' ? 'YouTube' : 'Reddit'}</span></td>
+      <td class="wrap-cell"><a class="src-link" href="${escapeHtml(v.url)}" target="_blank" rel="noopener">${escapeHtml(v.title || v.url)}</a>${v.subreddit ? ` <span class="muted">r/${escapeHtml(v.subreddit)}</span>` : ''}</td>
+      <td class="num">${fmtFull(v.comments_collected)}</td>
+      <td class="date">${v.published_at ? String(v.published_at).slice(0, 10) : '—'}</td></tr>`).join('');
+
+  return `<div class="tiles">${tiles}</div>
+    ${cov.warning ? `<div class="warn">${escapeHtml(cov.warning)}. Run <code>analyze_comments.py --client ${escapeHtml(state.slug)}</code> to cover the rest.</div>` : ''}
+    <section class="block"><div class="grid-2">
+      <div class="card">${cardHead('Sentiment', 'analyzed comments')}${sTotal ? sentimentBar(ov.sentiment, sTotal) : '<p class="list-empty">No analyzed comments yet.</p>'}
+        <p class="note">Sentiment toward whichever brand or product the comment discusses.</p></div>
+      <div class="card">${cardHead('Most-discussed brands', 'mentions · positive / negative · click a brand to read its comments')}${brands || '<p class="list-empty">No brands named yet.</p>'}</div>
+    </div></section>
+    <section class="block">
+      <div class="block-head"><h2>Topics</h2><span class="hint">click a topic to see its questions</span></div>
+      <div class="card">${topicRows || '<p class="list-empty">No topics yet.</p>'}</div>
+    </section>
+    <section class="block" id="r-questions-block">
+      <div class="block-head"><h2>Questions people ask</h2><span class="hint">most-upvoted first, duplicates merged</span></div>
+      <div class="filter-row" style="margin-top:0">
+        <input type="search" id="rq-search" placeholder="Search questions…" value="${escapeHtml(state.rq.search)}" aria-label="Search questions">
+        <select id="rq-platform" aria-label="Platform"><option value="">Reddit + YouTube</option><option value="reddit" ${state.rq.platform === 'reddit' ? 'selected' : ''}>Reddit</option><option value="youtube" ${state.rq.platform === 'youtube' ? 'selected' : ''}>YouTube</option></select>
+        <span id="rq-topic-chip"></span>
+      </div>
+      <div class="card" style="margin-top:10px" id="rq-list"><p class="list-empty">Loading…</p></div>
+    </section>
+    <section class="block" id="r-comments-block">
+      <div class="block-head"><h2>Comments</h2><span class="hint">most-upvoted first</span></div>
+      <div class="filter-row" style="margin-top:0">
+        <input type="search" id="rc-search" placeholder="Search comments…" value="${escapeHtml(state.rc.search)}" aria-label="Search comments">
+        <select id="rc-sentiment" aria-label="Sentiment">${[['', 'Any sentiment'], ['positive', 'Positive'], ['negative', 'Negative'], ['neutral', 'Neutral'], ['mixed', 'Mixed']].map(([v, l]) => `<option value="${v}" ${state.rc.sentiment === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        <input type="search" id="rc-about" placeholder="About brand…" value="${escapeHtml(state.rc.about)}" aria-label="About brand" style="width:150px">
+        <select id="rc-platform" aria-label="Platform"><option value="">Reddit + YouTube</option><option value="reddit" ${state.rc.platform === 'reddit' ? 'selected' : ''}>Reddit</option><option value="youtube" ${state.rc.platform === 'youtube' ? 'selected' : ''}>YouTube</option></select>
+      </div>
+      <div class="card" style="margin-top:10px" id="rc-list"><p class="list-empty">Loading…</p></div>
+    </section>
+    <section class="block">
+      <div class="block-head"><h2>Most-discussed threads & videos</h2><span class="hint">by comments collected</span></div>
+      <div class="inner" style="overflow-x:auto"><table><thead><tr><th>Platform</th><th>Thread / video</th><th class="num">Comments</th><th>Published</th></tr></thead><tbody>${srcRows}</tbody></table></div>
+    </section>`;
+}
+// One listener for every brand / topic link in the Research tab.
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-about]');
+  if (b) { filterAbout(b.dataset.about); return; }
+  const t = e.target.closest('[data-topic]');
+  if (t) filterTopic(t.dataset.topic);
+});
+afterRender.research = () => {
+  if (!document.getElementById('rq-list')) return;
+  const debounce = (fn, ms = 350) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+  const rqSearch = document.getElementById('rq-search');
+  rqSearch.addEventListener('input', debounce(() => { state.rq.search = rqSearch.value.trim(); loadQuestions(); }));
+  document.getElementById('rq-platform').addEventListener('change', e => { state.rq.platform = e.target.value; loadQuestions(); });
+  const rcSearch = document.getElementById('rc-search'), rcAbout = document.getElementById('rc-about');
+  rcSearch.addEventListener('input', debounce(() => { state.rc.search = rcSearch.value.trim(); loadComments(); }));
+  rcAbout.addEventListener('input', debounce(() => { state.rc.about = rcAbout.value.trim(); markActive(); loadComments(); }));
+  document.getElementById('rc-sentiment').addEventListener('change', e => { state.rc.sentiment = e.target.value; loadComments(); });
+  document.getElementById('rc-platform').addEventListener('change', e => { state.rc.platform = e.target.value; loadComments(); });
+  markActive(); loadQuestions(); loadComments();
+};
+// Mark the brand / topic that the list below is currently filtered by.
+function markActive() {
+  document.querySelectorAll('[data-topic]').forEach(el => el.classList.toggle('active', el.dataset.topic === state.rq.topic));
+  document.querySelectorAll('[data-about]').forEach(el => el.classList.toggle('active', el.dataset.about.toLowerCase() === state.rc.about.toLowerCase()));
+}
+function filterTopic(t) {
+  state.rq.topic = state.rq.topic === t ? '' : t;   // clicking the active topic clears it
+  markActive(); loadQuestions();
+  if (state.rq.topic) document.getElementById('r-questions-block')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+function clearTopic() { state.rq.topic = ''; markActive(); loadQuestions(); }
+function filterAbout(b) {
+  state.rc.about = state.rc.about.toLowerCase() === b.toLowerCase() ? '' : b;
+  const el = document.getElementById('rc-about'); if (el) el.value = state.rc.about;
+  markActive(); loadComments();
+  if (state.rc.about) document.getElementById('r-comments-block')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+function sourceMeta(x) {
+  return `${x.platform === 'youtube' ? 'YouTube' : 'Reddit'}${x.subreddit ? ' · r/' + escapeHtml(x.subreddit) : ''}${x.source_url ? ` · <a href="${escapeHtml(x.source_url)}" target="_blank" rel="noopener">${escapeHtml((x.source_title || 'source').slice(0, 80))}</a>` : ''}`;
+}
+async function loadQuestions() {
+  const box = document.getElementById('rq-list'); if (!box) return;
+  const chip = document.getElementById('rq-topic-chip');
+  chip.innerHTML = state.rq.topic ? `<span class="chip">topic: ${escapeHtml(state.rq.topic)} <button onclick="clearTopic()" aria-label="Clear topic">×</button></span>` : '';
+  const f = { ...state.rq };
+  box.classList.add('loading'); busy(+1);
+  try {
+    const d = await cached(`rq|${f.search}|${f.topic}|${f.platform}`, () =>
+      api(`/api/research/questions?client=${q(state.slug)}&search=${q(f.search)}&topic=${q(f.topic)}&platform=${q(f.platform)}&limit=25`));
+    if (JSON.stringify(f) !== JSON.stringify(state.rq)) return;
+    const qs = d.questions || [];
+    box.innerHTML = qs.length ? `<p class="note" style="margin:0">${fmtFull(d.matching_questions)} matching question${d.matching_questions === 1 ? '' : 's'}${d.matching_questions > qs.length ? ` · showing top ${qs.length}` : ''}</p>
+      <ul class="qa-list">${qs.map(x => `<li><span class="score-pill">▲${x.score ?? 0}</span>${escapeHtml(x.question)}<div class="meta">${sourceMeta(x)}</div></li>`).join('')}</ul>`
+      : '<p class="list-empty">No questions match these filters.</p>';
+  } catch (e) { box.innerHTML = `<p class="list-empty">Couldn't load: ${escapeHtml(e.message)}</p>`; }
+  finally { box.classList.remove('loading'); busy(-1); }
+}
+async function loadComments() {
+  const box = document.getElementById('rc-list'); if (!box) return;
+  const f = { ...state.rc };
+  box.classList.add('loading'); busy(+1);
+  try {
+    const d = await cached(`rc|${f.search}|${f.sentiment}|${f.about}|${f.platform}`, () =>
+      api(`/api/research/comments?client=${q(state.slug)}&search=${q(f.search)}&sentiment=${q(f.sentiment)}&about=${q(f.about)}&platform=${q(f.platform)}&limit=15`));
+    if (JSON.stringify(f) !== JSON.stringify(state.rc)) return;
+    const cs = d.comments || [];
+    box.innerHTML = cs.length ? `<ul class="qa-list">${cs.map(x => `<li><span class="score-pill">▲${x.score ?? 0}</span>${escapeHtml(x.comment)}${x.comment && x.comment.length >= 600 ? '…' : ''}
+        <div class="meta">${x.sentiment ? `<span class="sent ${escapeHtml(x.sentiment)}">${escapeHtml(x.sentiment)}</span>${x.about ? ` about ${escapeHtml(x.about)}` : ''} · ` : ''}${sourceMeta(x)}${x.posted_at ? ' · ' + String(x.posted_at).slice(0, 10) : ''}</div></li>`).join('')}</ul>`
+      : '<p class="list-empty">No comments match these filters.</p>';
+  } catch (e) { box.innerHTML = `<p class="list-empty">Couldn't load: ${escapeHtml(e.message)}</p>`; }
+  finally { box.classList.remove('loading'); busy(-1); }
+}
+
+// ---------------------------------------------------------------------------
+// Shopify (raw sections, unchanged until the new upload framework)
+// ---------------------------------------------------------------------------
+async function shopifyTab() {
+  const sections = await L.shopify();
+  if (!sections.length) return empty('No Shopify report uploaded yet for this client.');
   const groups = [];
   for (const s of sections) {
     const last = groups[groups.length - 1];
-    if (!last || last.period !== s.report_period) {
-      groups.push({ period: s.report_period, sections: [] });
-    }
+    if (!last || last.period !== s.report_period) groups.push({ period: s.report_period, sections: [] });
     groups[groups.length - 1].sections.push(s);
   }
-
-  return groups.map(g => `
-    <section class="block">
-      <div class="block-head">
-        <h2>Shopify report</h2>
-        <span class="hint">${g.period ? escapeHtml(g.period) : 'monthly'}</span>
-      </div>
-      <div class="inner">
-        <details class="shopify-details">
-          <summary>
-            <span class="s-name">Report sections</span>
-            <span class="section-meta">${g.sections.length} section${g.sections.length === 1 ? '' : 's'}</span>
-          </summary>
-          <div class="shopify-body">${g.sections.map(sectionTable).join('')}</div>
-        </details>
-      </div>
-    </section>
-  `).join('');
+  const sectionTable = s => `<details class="fold"><summary><span class="s-name">${escapeHtml(s.section_name)}</span><span class="section-meta">${(s.rows || []).length} rows</span></summary>
+    <div class="table-scroll"><table><thead><tr>${(s.columns || []).map(c => `<th>${escapeHtml(c)}</th>`).join('')}</tr></thead>
+    <tbody>${(s.rows || []).map(r => `<tr>${r.map(v => `<td>${escapeHtml(v)}</td>`).join('')}</tr>`).join('')}</tbody></table></div></details>`;
+  return `<p class="note" style="margin-top:18px">Raw Shopify sections as uploaded. This view will be replaced once Shopify moves to the new upload framework.</p>` +
+    [...groups].reverse().map(g => `<section class="block"><div class="block-head"><h2>${g.period ? escapeHtml(g.period) : 'Monthly report'}</h2><span class="hint">${g.sections.length} section${g.sections.length === 1 ? '' : 's'}</span></div>
+      <div class="inner">${g.sections.map(sectionTable).join('')}</div></section>`).join('');
 }
 
-/* Research panel: YouTube/Reddit sources + top comments */
-function researchHtml(stats, sources, comments) {
-  if (!stats.sources) {
-    return `<section class="block">
-      <div class="block-head"><h2>Research (YouTube &amp; Reddit)</h2></div>
-      <div class="inner"><p class="empty">No research sources ingested yet for this client.</p></div>
-    </section>`;
-  }
-
-  const platformTag = p => p === 'youtube' ? 'YouTube' : p === 'reddit' ? 'Reddit' : escapeHtml(p);
-  const srcRows = sources.map(v => `
-    <tr>
-      <td><span class="plat-tag plat-${escapeHtml(v.platform)}">${platformTag(v.platform)}</span></td>
-      <td><a class="src-link" href="${escapeHtml(v.url)}" target="_blank" rel="noopener">${escapeHtml(v.title || v.url)}</a></td>
-      <td class="num">${v.comment_count}</td>
-      <td class="muted">${v.published_at ? escapeHtml(String(v.published_at).slice(0, 10)) : '&mdash;'}</td>
-    </tr>`).join('');
-
-  const comRows = comments.map(c => {
-    const body = (c.body || '').slice(0, 240);
-    return `
-    <tr>
-      <td class="muted">${escapeHtml(c.author || 'unknown')}</td>
-      <td class="num">${c.score ?? '&mdash;'}</td>
-      <td>${escapeHtml(body)}${(c.body || '').length > 240 ? '&hellip;' : ''}</td>
-      <td class="muted">${escapeHtml(c.source_title || '')}</td>
-    </tr>`;
-  }).join('');
-
-  const plats = (stats.platforms || []).map(p => `${platformTag(p.platform)}: ${p.n}`).join(' &middot; ');
-
-  return `
-    <section class="block">
-      <div class="block-head">
-        <h2>Research (YouTube &amp; Reddit)</h2>
-        <span class="hint">${stats.sources} sources &middot; ${stats.comments} comments &middot; ${plats}</span>
-      </div>
-      <div class="inner">
-        <details class="shopify-details" open>
-          <summary><span class="s-name">Recent sources</span><span class="section-meta">latest ${sources.length}</span></summary>
-          <div class="shopify-body">
-            <div class="table-scroll"><table>
-              <thead><tr><th>Platform</th><th>Video / thread</th><th>Comments</th><th>Published</th></tr></thead>
-              <tbody>${srcRows}</tbody>
-            </table></div>
-          </div>
-        </details>
-        <details class="shopify-details">
-          <summary><span class="s-name">Top comments by upvotes</span><span class="section-meta">top ${comments.length}</span></summary>
-          <div class="shopify-body">
-            <div class="table-scroll"><table>
-              <thead><tr><th>Author</th><th>Score</th><th>Comment</th><th>On</th></tr></thead>
-              <tbody>${comRows}</tbody>
-            </table></div>
-          </div>
-        </details>
-      </div>
-    </section>`;
-}
-
-async function loadClient(slug) {
-  const content = document.getElementById('content');
-  content.innerHTML = '<div class="empty">Loading…</div>';
-
-  const [summaryRes, queriesRes, mentionsRes, sourcesRes, shopifyRes, rstatsRes, rsourcesRes, rcommentsRes] = await Promise.all([
-    fetch(`/api/summary?client=${encodeURIComponent(slug)}`),
-    fetch(`/api/queries?client=${encodeURIComponent(slug)}`),
-    fetch(`/api/mentions?client=${encodeURIComponent(slug)}`),
-    fetch(`/api/top-sources?client=${encodeURIComponent(slug)}`),
-    fetch(`/api/shopify-report?client=${encodeURIComponent(slug)}`),
-    fetch(`/api/research-stats?client=${encodeURIComponent(slug)}`),
-    fetch(`/api/research-sources?client=${encodeURIComponent(slug)}`),
-    fetch(`/api/research-comments?client=${encodeURIComponent(slug)}`),
-  ]);
-  const summary = await summaryRes.json();
-  const queries = await queriesRes.json();
-  const mentions = await mentionsRes.json();
-  const topSources = await sourcesRes.json();
-  const shopifySections = await shopifyRes.json();
-  const rstats = await rstatsRes.json();
-  const rsources = await rsourcesRes.json();
-  const rcomments = await rcommentsRes.json();
-
-  if (!summary.length && !shopifySections.length) {
-    content.innerHTML = '<div class="empty">No data yet for this client.</div>';
-    return;
-  }
-
-  content.innerHTML = aiVisibilityHtml(summary, queries, mentions, topSources)
-    + researchHtml(rstats, rsources, rcomments)
-    + shopifyReportHtml(shopifySections);
-  renderChart(summary);
-}
-
-function toggleDetail(i) {
-  document.getElementById(`detail-${i}`).classList.toggle('open');
-}
-
-// --- Init ---
-
-// --- New-data banner: shows WHAT was uploaded, not just when ---
+// ---------------------------------------------------------------------------
+// Live upload feed (unchanged behaviour)
+// ---------------------------------------------------------------------------
 let lastIngestSeen = null;
-
 function fmtWhen(iso) {
-  const d = new Date(iso);
-  const mins = Math.round((Date.now() - d.getTime()) / 60000);
+  const mins = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
   if (mins < 1) return 'just now';
   if (mins < 60) return mins + ' min ago';
   const h = Math.round(mins / 60);
-  if (h < 24) return h + 'h ago';
-  return Math.round(h / 24) + 'd ago';
+  return h < 24 ? h + 'h ago' : Math.round(h / 24) + 'd ago';
 }
-
 function describeItem(it) {
   const who = escapeHtml(it.client_name || '');
   if (it.kind === 'research_source') {
@@ -642,54 +1378,36 @@ function describeItem(it) {
     const n = it.comment_count || 0;
     return `${kind} + ${n} comment${n === 1 ? '' : 's'} for <strong>${who}</strong> &mdash; ${escapeHtml((it.title || '').slice(0, 60))}${(it.title || '').length > 60 ? '&hellip;' : ''}`;
   }
-  if (it.kind === 'ai_visibility') {
-    return `<strong>${who}</strong> &mdash; ${it.rows} AI visibility row${it.rows === 1 ? '' : 's'} (${escapeHtml(platformLabel(it.platform))})`;
-  }
-  if (it.kind === 'shopify') {
-    return `<strong>${who}</strong> &mdash; ${it.sections} Shopify report section${it.sections === 1 ? '' : 's'}`;
-  }
+  if (it.kind === 'ai_visibility') return `<strong>${who}</strong> &mdash; ${it.rows} AI visibility row${it.rows === 1 ? '' : 's'} (${escapeHtml(platformLabel(it.platform))})`;
+  if (it.kind === 'shopify') return `<strong>${who}</strong> &mdash; ${it.sections} report section${it.sections === 1 ? '' : 's'}`;
   return escapeHtml(JSON.stringify(it));
 }
-
-function feedLine(it) {
-  const title = describeItem(it);
-  if (it.url) return `<a href="${escapeHtml(it.url)}" target="_blank" rel="noopener">${title}</a>`;
-  return title;
-}
-
-/* LIVE DATA FEED: polls every 30s, always visible. Shows what landed
-   recently across every client; flashes 'NEW' when something fresh arrives. */
-async function checkIngest(initial = false) {
+const feedLine = it => it.url ? `<a href="${escapeHtml(it.url)}" target="_blank" rel="noopener">${describeItem(it)}</a>` : describeItem(it);
+async function checkIngest() {
   try {
-    const res = await fetch('/api/recent-uploads?minutes=120&limit=15');
-    const data = await res.json();
-    const el = document.getElementById('data-banner');
-    const text = document.getElementById('data-banner-text');
+    const data = await api('/api/recent-uploads?minutes=120&limit=15');
+    const el = document.getElementById('data-banner'), text = document.getElementById('data-banner-text');
     const items = data.items || [];
-    if (!items.length) {
-      text.innerHTML = 'Live data feed &mdash; no uploads in the last 2 hours';
-      el.classList.add('visible');
-      return;
-    }
+    if (!items.length) { text.innerHTML = 'Live data feed &mdash; no uploads in the last 2 hours'; el.classList.add('visible'); return; }
     const t = new Date(data.latest).getTime();
     const isNew = lastIngestSeen !== null && t > lastIngestSeen;
     lastIngestSeen = t;
-    const latest = items[0];
-    const head = isNew
-      ? `<span class="new-tag">NEW</span> <strong>Just landed</strong> &mdash; ${feedLine(latest)}`
-      : `Last upload ${fmtWhen(data.latest)} &mdash; ${feedLine(latest)}`;
-    const rest = items.slice(1).map(it =>
-      `<li>${feedLine(it)} <span class="when">${fmtWhen(it.at)}</span></li>`).join('');
+    const head = isNew ? `<span class="new-tag">NEW</span> <strong>Just landed</strong> &mdash; ${feedLine(items[0])}`
+                       : `Last upload ${fmtWhen(data.latest)} &mdash; ${feedLine(items[0])}`;
+    const rest = items.slice(1).map(it => `<li>${feedLine(it)} <span class="when">${fmtWhen(it.at)}</span></li>`).join('');
     text.innerHTML = `${head}${items.length > 1 ? `<details class="upload-feed"><summary>Live feed &middot; + ${items.length - 1} more recent</summary><ul>${rest}</ul></details>` : ''}`;
     el.classList.add('visible');
-  } catch (e) { /* silent */ }
+  } catch { /* silent */ }
 }
-
-checkIngest(true);
+checkIngest();
 setInterval(checkIngest, 30 * 1000);
-
-// --- Init ---
+window.addEventListener('hashchange', () => {
+  const h = readHash();
+  if (h.slug && h.slug !== state.slug) { document.getElementById('client-select').value = h.slug; setClient(h.slug); }
+  if (h.tab && h.tab !== state.tab) setTab(h.tab);
+});
 loadClients();
+
 </script>
 </body>
 </html>

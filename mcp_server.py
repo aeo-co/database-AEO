@@ -1520,22 +1520,38 @@ def get_research_topics(client: Any, platform: str = "", limit: int = 20) -> dic
             cli, err = _research_client(cur, client)
             if err:
                 return err
+            # 1) topic counts - only touches research_comments when a
+            #    platform filter needs it (the join is the slow part).
+            plat_join = ("JOIN research_comments rc ON rc.id = a.comment_id AND rc.platform = %(p)s"
+                         if p else "")
             cur.execute(
-                """WITH t AS (
-                       SELECT lower(x.tag) AS topic, a.is_question, a.question_text, a.sentiment, rc.score
-                         FROM research_comment_analysis a
-                         JOIN research_comments rc ON rc.id = a.comment_id,
-                              jsonb_array_elements_text(a.topics) x(tag)
-                        WHERE a.client_id = %(c)s AND (%(p)s = '' OR rc.platform = %(p)s))
-                   SELECT topic, count(*) AS comments,
-                          count(*) FILTER (WHERE is_question) AS questions,
-                          count(*) FILTER (WHERE sentiment = 'positive') AS positive,
-                          count(*) FILTER (WHERE sentiment = 'negative') AS negative,
-                          (array_agg(question_text ORDER BY score DESC NULLS LAST)
-                             FILTER (WHERE is_question AND question_text IS NOT NULL))[1:2] AS example_questions
-                     FROM t GROUP BY topic ORDER BY comments DESC LIMIT %(l)s""",
+                f"""SELECT lower(x.tag) AS topic, count(*) AS comments,
+                           count(*) FILTER (WHERE a.is_question) AS questions,
+                           count(*) FILTER (WHERE a.sentiment = 'positive') AS positive,
+                           count(*) FILTER (WHERE a.sentiment = 'negative') AS negative
+                      FROM research_comment_analysis a {plat_join},
+                           jsonb_array_elements_text(a.topics) x(tag)
+                     WHERE a.client_id = %(c)s
+                     GROUP BY 1 ORDER BY comments DESC LIMIT %(l)s""",
                 {"c": cli["id"], "p": p, "l": max(1, min(int(limit), 100))})
             rows = cur.fetchall()
+            # 2) two most-upvoted example questions for just those topics
+            if rows:
+                cur.execute(
+                    """SELECT topic, (array_agg(question_text ORDER BY score DESC NULLS LAST))[1:2] AS ex
+                         FROM (SELECT lower(x.tag) AS topic, a.question_text, rc.score
+                                 FROM research_comment_analysis a
+                                 JOIN research_comments rc ON rc.id = a.comment_id,
+                                      jsonb_array_elements_text(a.topics) x(tag)
+                                WHERE a.client_id = %(c)s AND a.is_question
+                                  AND a.question_text IS NOT NULL
+                                  AND (%(p)s = '' OR rc.platform = %(p)s)
+                                  AND lower(x.tag) = ANY(%(t)s)) q
+                        GROUP BY topic""",
+                    {"c": cli["id"], "p": p, "t": [r["topic"] for r in rows]})
+                ex = {r["topic"]: r["ex"] for r in cur.fetchall()}
+                for r in rows:
+                    r["example_questions"] = ex.get(r["topic"]) or []
             coverage = _coverage(cur, cli["id"])
     return {"client": cli["name"], "slug": cli["slug"], "platform": p or None,
             "topics": rows, "coverage": coverage}

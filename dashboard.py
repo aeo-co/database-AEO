@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from db import get_conn
-from ai_visibility_quality import RejectedRow, weekly_completeness
+from ai_visibility_quality import RejectedRow, quality_report, weekly_completeness
 from ingest_ai_visibility import ingest_file as ingest_ai_file, ingest_row as ingest_ai_row
 from ingest_reddit_csv import ingest_comment as ingest_reddit_comment, ingest_file as ingest_reddit_file
 from ingest_shopify_reports import ingest_file as ingest_shopify_file
@@ -188,6 +188,8 @@ def shopify_report(client: str):
                 SELECT section_name, report_period, columns, rows, ingested_at
                 FROM shopify_report_sections
                 WHERE client_id = %(cid)s
+                  -- GA4 / GSC / meta live in their own tabs now
+                  AND section_name !~ ' (ga4|gsc_|meta$|ai_snapshot)'
                 ORDER BY report_period NULLS FIRST, id;
                 """,
                 {"cid": client_row["id"]},
@@ -402,6 +404,18 @@ def ai_visibility_completeness(week: Optional[_date] = None, client: Optional[st
     """
     with get_conn() as conn, conn.cursor() as cur:
         return weekly_completeness(cur, week, client)
+
+
+@app.get("/api/ai-visibility/quality")
+def ai_visibility_quality(client: str, week: Optional[_date] = None):
+    """
+    The dashboard's data-quality view for one client: completeness per
+    platform, missing checks, flagged rows and refused rows for a week
+    (default: the latest week with checks), plus how many other clients
+    are complete that week.
+    """
+    with get_conn() as conn, conn.cursor() as cur:
+        return quality_report(cur, client, week)
 
 
 class RedditCommentRow(BaseModel):
@@ -767,6 +781,154 @@ def research_stats(client: str):
                 "comments": cur.fetchone()["count"],
                 "platforms": by_platform,
             }
+
+
+# ---------------------------------------------------------------------------
+# Tabbed client page: Overview / Search (GSC) / Traffic (GA4) / Research.
+# These reuse the MCP server's query functions so the dashboard and Echo
+# always show the same numbers from the same SQL.
+# ---------------------------------------------------------------------------
+import mcp_server as _mcp
+
+
+def _client_id(cur, slug):
+    cur.execute("SELECT id, name, slug FROM clients WHERE slug = %(s)s", {"s": slug})
+    row = cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail=f"unknown client '{slug}'")
+    return row
+
+
+def _iso(v):
+    return v.isoformat() if hasattr(v, "isoformat") else v
+
+
+@app.get("/api/overview")
+def client_overview(client: str):
+    """Headline numbers for the Overview tab: AI visibility this week vs last
+    week, latest GSC / GA4 month vs the month before (invalid GA4 months
+    skipped), research counts, monthly trend series, and data freshness."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cli = _client_id(cur, client)
+            cid = cli["id"]
+
+            cur.execute(
+                """SELECT date_trunc('week', check_date)::date AS week,
+                          avg(visibility_score) AS score, count(*) AS checks
+                     FROM ai_visibility_checks WHERE client_id = %s
+                    GROUP BY 1 ORDER BY 1 DESC LIMIT 12""", (cid,))
+            ai_weeks = [{"week": _iso(r["week"]), "score": round(_num(r["score"]), 1) if r["score"] is not None else None,
+                         "checks": r["checks"]} for r in reversed(cur.fetchall())]
+
+            cur.execute(
+                """SELECT week_start, week_end, clicks, impressions, ctr, avg_position
+                     FROM gsc_weekly WHERE client_id = %s AND week_end - week_start > 6
+                    ORDER BY week_start""", (cid,))
+            gsc_months = [{"start": _iso(r["week_start"]), "end": _iso(r["week_end"]),
+                           "clicks": r["clicks"], "impressions": r["impressions"],
+                           "ctr_pct": _num(r["ctr"]), "avg_position": _num(r["avg_position"])}
+                          for r in cur.fetchall()]
+
+            cur.execute(
+                """SELECT week_start, week_end, sessions, conversions,
+                          coalesce((metrics->>'invalid')::boolean, false) AS invalid,
+                          (metrics->'ai_total'->>'sessions')::numeric AS ai_sessions
+                     FROM ga4_weekly WHERE client_id = %s AND week_end - week_start > 6
+                    ORDER BY week_start""", (cid,))
+            ga4_months = [{"start": _iso(r["week_start"]), "end": _iso(r["week_end"]),
+                           "sessions": r["sessions"], "key_events": r["conversions"],
+                           "invalid": r["invalid"], "ai_sessions": _num(r["ai_sessions"])}
+                          for r in cur.fetchall()]
+
+            cur.execute(
+                """SELECT (SELECT count(*) FROM research_sources WHERE client_id = %(c)s) AS sources,
+                          (SELECT count(*) FROM research_comments WHERE client_id = %(c)s) AS comments,
+                          (SELECT count(*) FROM research_comment_analysis
+                            WHERE client_id = %(c)s AND is_question) AS questions,
+                          (SELECT max(fetched_at) FROM research_sources WHERE client_id = %(c)s) AS fetched""",
+                {"c": cid})
+            research = cur.fetchone()
+            own = (cli["name"] or "").lower().replace(" ", "")
+            cur.execute(
+                """SELECT mode() WITHIN GROUP (ORDER BY sentiment_target) AS brand, count(*) AS mentions
+                     FROM research_comment_analysis
+                    WHERE client_id = %s AND sentiment_target IS NOT NULL
+                    GROUP BY lower(sentiment_target) ORDER BY mentions DESC LIMIT 5""", (cid,))
+            brands = [b for b in cur.fetchall() if own not in (b["brand"] or "").lower().replace(" ", "")]
+
+            cur.execute(
+                """SELECT (SELECT max(check_date) FROM ai_visibility_checks WHERE client_id = %(c)s) AS ai,
+                          (SELECT max(week_end) FROM gsc_weekly WHERE client_id = %(c)s) AS gsc,
+                          (SELECT max(week_end) FROM ga4_weekly WHERE client_id = %(c)s) AS ga4""",
+                {"c": cid})
+            fresh = cur.fetchone()
+
+    valid_ga4 = [m for m in ga4_months if not m["invalid"]]
+    return {
+        "client": cli["name"], "slug": cli["slug"],
+        "ai_weeks": ai_weeks,
+        "gsc_months": gsc_months,
+        "ga4_months": ga4_months,
+        "ga4_latest": valid_ga4[-1] if valid_ga4 else None,
+        "ga4_previous": valid_ga4[-2] if len(valid_ga4) > 1 else None,
+        "research": {"sources": research["sources"], "comments": research["comments"],
+                     "questions": research["questions"],
+                     "top_competitor": brands[0] if brands else None},
+        "freshness": {"ai_visibility": _iso(fresh["ai"]), "gsc": _iso(fresh["gsc"]),
+                      "ga4": _iso(fresh["ga4"]), "research": _iso(research["fetched"])},
+    }
+
+
+@app.get("/api/ga4")
+def ga4_periods(client: str):
+    """Every GA4 period (weekly + monthly) for the Traffic tab."""
+    return _mcp.get_ga4_summary(client, limit=52)
+
+
+@app.get("/api/gsc")
+def gsc_periods(client: str, internal: bool = False):
+    """Every GSC period (weekly + monthly) totals for the Search tab."""
+    return _mcp.get_gsc_summary(client, limit=52, include_internal=internal)
+
+
+@app.get("/api/gsc-breakdown")
+def gsc_breakdown(client: str, kind: str, period: str = "latest",
+                  period_kind: str = "monthly", limit: int = 20, internal: bool = False):
+    """One GSC breakdown (top pages, queries, countries, ...) for one period."""
+    return _mcp.get_gsc_breakdown(client, kind, period=period, period_kind=period_kind,
+                                  limit=limit, include_internal=internal)
+
+
+@app.get("/api/research/overview")
+def research_overview_api(client: str):
+    return _mcp.get_research_overview(client)
+
+
+@app.get("/api/research/questions")
+def research_questions_api(client: str, search: str = "", topic: str = "",
+                           platform: str = "", limit: int = 30):
+    return _mcp.get_research_questions(client, search=search, topic=topic,
+                                       platform=platform, limit=limit)
+
+
+@app.get("/api/research/topics")
+def research_topics_api(client: str, platform: str = "", limit: int = 15):
+    return _mcp.get_research_topics(client, platform=platform, limit=limit)
+
+
+@app.get("/api/research/comments")
+def research_comments_api(client: str, search: str = "", sentiment: str = "",
+                          about: str = "", topic: str = "", platform: str = "", limit: int = 20):
+    return _mcp.get_research_comments(client, search=search, sentiment=sentiment, about=about,
+                                      topic=topic, platform=platform, limit=limit)
+
+
+@app.get("/api/research/sources")
+def research_sources_api(client: str, platform: str = "", community: str = "",
+                         search: str = "", limit: int = 15):
+    return _mcp.get_research_sources(client, platform=platform, community=community,
+                                     search=search, limit=limit)
 
 
 # Static frontend. Only the pages and vendor/ are served - never mount the

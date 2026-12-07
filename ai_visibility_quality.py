@@ -199,3 +199,75 @@ def weekly_completeness(cur, week: date | None = None, client_slug: str | None =
         # flat list, ready for an n8n loop that re-sends each one
         "missing": [m for c in out_clients for m in c["missing"]],
     }
+
+
+def quality_report(cur, client_slug: str, week: date | None = None) -> dict:
+    """Everything the dashboard's data-quality view shows for one client and
+    one week: completeness per platform, the missing checks, rows tagged
+    with quality_flags, refused rows, plus a one-line status of every other
+    client that week. `week` defaults to the latest week that has checks."""
+    cur.execute(
+        """SELECT DISTINCT date_trunc('week', check_date)::date AS wk
+             FROM ai_visibility_checks
+            WHERE check_date >= current_date - 63
+            ORDER BY 1 DESC"""
+    )
+    weeks = [r["wk"] for r in cur.fetchall()]
+    if week is None:
+        week = weeks[0] if weeks else date.today()
+    start, end = week_bounds(week)
+
+    everyone = weekly_completeness(cur, start)
+    mine = next((c for c in everyone["clients"] if c["slug"] == client_slug), None)
+
+    cur.execute(
+        """SELECT a.platform, a.query_text, a.quality_flags, a.visibility_score,
+                  a.brand_position, a.total_brands
+             FROM ai_visibility_checks a JOIN clients c ON c.id = a.client_id
+            WHERE c.slug = %s AND a.check_date BETWEEN %s AND %s
+              AND a.quality_flags <> '{}'
+            ORDER BY a.platform, a.query_text""",
+        (client_slug, start, end),
+    )
+    flagged = cur.fetchall()
+
+    # Refused rows carry the client name n8n sent, so match it the way the
+    # endpoint does: name or alias with case, spaces and punctuation removed.
+    cur.execute(
+        """WITH keys AS (
+               SELECT regexp_replace(lower(name), '[^a-z0-9]', '', 'g') AS k FROM clients WHERE slug = %s
+               UNION SELECT a.alias FROM client_aliases a JOIN clients c ON c.id = a.client_id WHERE c.slug = %s)
+           SELECT r.received_at, r.platform, r.query_text, r.reason, r.detail
+             FROM ai_visibility_rejects r
+            WHERE r.check_date BETWEEN %s AND %s
+              AND regexp_replace(lower(r.client), '[^a-z0-9]', '', 'g') IN (SELECT k FROM keys)
+            ORDER BY r.received_at DESC LIMIT 200""",
+        (client_slug, client_slug, start, end),
+    )
+    rejects = cur.fetchall()
+    for r in rejects:
+        r["received_at"] = r["received_at"].isoformat()
+
+    # quality_flags only exist on rows loaded since the flags were added
+    cur.execute("SELECT min(check_date) AS d FROM ai_visibility_checks WHERE quality_flags <> '{}'")
+    flags_since = cur.fetchone()["d"]
+
+    incomplete = [{"slug": c["slug"], "client": c["client"], "missing": len(c["missing"])}
+                  for c in everyone["clients"] if c["missing"]]
+    return {
+        "week_start": str(start), "week_end": str(end),
+        "weeks": [str(w) for w in weeks],
+        "has_checks": mine is not None,
+        "expected_per_platform": mine["expected_per_platform"] if mine else 0,
+        "per_platform": mine["per_platform"] if mine else {p: 0 for p in PLATFORMS},
+        "missing": mine["missing"] if mine else [],
+        "flagged": flagged,
+        "flags_since": str(flags_since) if flags_since else None,
+        "rejects": rejects,
+        "all_clients": {
+            "total": len(everyone["clients"]),
+            "complete": len(everyone["clients"]) - len(incomplete),
+            "incomplete": incomplete,
+            "absent": everyone["absent_clients"],
+        },
+    }
