@@ -301,6 +301,378 @@ CREATE INDEX IF NOT EXISTS idx_research_comments_parent ON research_comments (pl
 CREATE INDEX IF NOT EXISTS idx_comment_analysis_client ON research_comment_analysis (client_id);
 CREATE INDEX IF NOT EXISTS idx_comment_analysis_questions ON research_comment_analysis (client_id) WHERE is_question;
 
+-- =====================================================================
+-- Tables that already existed on the live DB but were never in this file.
+-- Definitions copied from the live DB (2026-12-11).
+-- =====================================================================
+
+-- Daily GA4 sessions per session source (chatgpt.com, google, ...), loaded
+-- from '<client>-ga4-source-daily-*' file exports by a loader that isn't in
+-- this repo. File history only - the n8n analytics sync writes to
+-- ga4_by_source instead, so this table's key (and that loader) stay as is.
+CREATE TABLE IF NOT EXISTS ga4_daily_source (
+    id BIGSERIAL PRIMARY KEY,
+    client_id INT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    session_source TEXT NOT NULL,
+    day DATE NOT NULL,
+    sessions INT,
+    engaged_sessions INT,
+    engagement_rate NUMERIC,
+    avg_engagement NUMERIC,             -- seconds
+    session_events NUMERIC,
+    event_count BIGINT,
+    key_events INT,
+    session_key_event_rate NUMERIC,
+    total_revenue NUMERIC,
+    source_file TEXT,
+    ingested_at TIMESTAMPTZ DEFAULT now(),
+    UNIQUE (client_id, session_source, day)
+);
+
+-- GSC exports for an arbitrary date range, stored raw like
+-- shopify_report_sections (columns + rows as JSON). report_kind is
+-- 'search' or 'ai_features' (some older rows say 'ai-features').
+CREATE TABLE IF NOT EXISTS gsc_range_reports (
+    id BIGSERIAL PRIMARY KEY,
+    client_id INT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    report_kind TEXT NOT NULL,
+    section TEXT NOT NULL,
+    date_from DATE,
+    date_to DATE,
+    columns JSONB NOT NULL,
+    rows JSONB NOT NULL,
+    source_file TEXT,
+    ingested_at TIMESTAMPTZ DEFAULT now(),
+    UNIQUE (client_id, report_kind, section)
+);
+
+-- Both were created on the live DB without a foreign key to clients, so
+-- deleting a client left their rows behind. NOT VALID enforces the key
+-- for new rows without checking old ones, so this can't fail on a stray
+-- old row. No-op once the constraint exists.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ga4_daily_source_client_id_fkey') THEN
+        ALTER TABLE ga4_daily_source ADD CONSTRAINT ga4_daily_source_client_id_fkey
+            FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE CASCADE NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'gsc_range_reports_client_id_fkey') THEN
+        ALTER TABLE gsc_range_reports ADD CONSTRAINT gsc_range_reports_client_id_fkey
+            FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE CASCADE NOT VALID;
+    END IF;
+END $$;
+
+-- =====================================================================
+-- Analytics sync: data pulled straight from the GA4, GSC, Merchant Center
+-- and Shopify APIs by the n8n "Multi-Client Analytics Sync" workflow, as
+-- daily, weekly and monthly reports. Every table keys on our integer
+-- clients.id with ON DELETE CASCADE, like the rest of the DB. These sit
+-- alongside the file-based tables (ga4_weekly, gsc_weekly, shopify_weekly,
+-- ga4_daily_source), which keep that history and its caveats.
+--
+-- Periods: week = Monday-Sunday, month = calendar month, in the client's
+-- timezone (the GA4 property's own timezone for GA4; Pacific time for GSC,
+-- which is how Google reports it).
+--
+-- What's stored vs. calculated:
+--   * GA4 and GSC store a row per day, week AND month, each pulled from the
+--     API for that exact date range. They can't be added up from days:
+--     users are counted once per range, and GSC's anonymized queries and
+--     row limits differ per range. The writer sends period_kind +
+--     period_start; Postgres computes period_end and rejects a week that
+--     doesn't start on a Monday or a month that doesn't start on the 1st.
+--     is_partial = the period hadn't ended (or settled) when it was pulled;
+--     the sync re-pulls it until it has.
+--   * Shopify stores orders; shopify_sales_by_period adds them up per day /
+--     week / month, so the totals always match the orders.
+--   * Merchant Center stores a daily snapshot; gmc_disapproved_by_period
+--     rolls it up per week / month.
+-- =====================================================================
+
+-- Which clients the sync pulls, from where. One row per synced client;
+-- a client with no row here is not synced. Never put secrets in this
+-- table - shopify_secret_ref is the *name* of a credential in n8n /
+-- the secrets manager.
+CREATE TABLE IF NOT EXISTS client_sync_config (
+    client_id               INT PRIMARY KEY REFERENCES clients(id) ON DELETE CASCADE,
+    is_active               BOOLEAN NOT NULL DEFAULT true,
+    timezone                TEXT NOT NULL DEFAULT 'UTC',     -- IANA name, e.g. America/New_York
+    enabled_sources         TEXT[] NOT NULL DEFAULT '{}'
+        CHECK (enabled_sources <@ ARRAY['ga4', 'gsc', 'gmc', 'shopify']),
+    ga4_property_id         TEXT CHECK (ga4_property_id ~ '^[0-9]+$'),
+    gsc_property_url        TEXT,       -- sc-domain:acme.com or https://acme.com/
+    gmc_account_id          TEXT CHECK (gmc_account_id ~ '^[0-9]+$'),
+    shopify_shop_subdomain  TEXT,       -- 'acme-store' for acme-store.myshopify.com
+    shopify_secret_ref      TEXT,
+    backfill_from           DATE,       -- first date to pull on the initial run
+    notes                   TEXT,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- GA4 by channel group x landing page, per day / week / month. The hash
+-- is computed by Postgres - inserts leave landing_page_hash out.
+CREATE TABLE IF NOT EXISTS ga4_by_channel_page (
+    client_id          INT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    property_id        TEXT NOT NULL,
+    period_kind        TEXT NOT NULL CHECK (period_kind IN ('day', 'week', 'month')),
+    period_start       DATE NOT NULL,
+    period_end         DATE GENERATED ALWAYS AS (CASE period_kind
+                           WHEN 'day' THEN period_start
+                           WHEN 'week' THEN period_start + 6
+                           ELSE (period_start + interval '1 month' - interval '1 day')::date END) STORED,
+    channel_group      TEXT NOT NULL,   -- sessionDefaultChannelGroup
+    landing_page       TEXT NOT NULL,   -- landingPagePlusQueryString; '(not set)' kept as-is
+    landing_page_hash  TEXT GENERATED ALWAYS AS (md5(landing_page)) STORED,
+    sessions           BIGINT NOT NULL DEFAULT 0,
+    engaged_sessions   BIGINT NOT NULL DEFAULT 0,
+    total_users        BIGINT NOT NULL DEFAULT 0,
+    new_users          BIGINT NOT NULL DEFAULT 0,
+    key_events         NUMERIC NOT NULL DEFAULT 0,
+    purchase_revenue   NUMERIC NOT NULL DEFAULT 0,
+    is_partial         BOOLEAN NOT NULL DEFAULT false,
+    run_id             TEXT,            -- n8n execution id that last wrote the row
+    loaded_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (period_kind <> 'week'  OR extract(isodow FROM period_start) = 1),
+    CHECK (period_kind <> 'month' OR extract(day FROM period_start) = 1),
+    PRIMARY KEY (client_id, period_kind, period_start, channel_group, landing_page_hash)
+);
+
+-- GA4 by session source (chatgpt.com, google, ...), per day / week /
+-- month. This is where AI-assistant traffic shows up - channel group
+-- alone can't tell ChatGPT from any other referral. Same metrics as the
+-- file-loaded ga4_daily_source, plus users.
+CREATE TABLE IF NOT EXISTS ga4_by_source (
+    client_id               INT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    property_id             TEXT NOT NULL,
+    period_kind             TEXT NOT NULL CHECK (period_kind IN ('day', 'week', 'month')),
+    period_start            DATE NOT NULL,
+    period_end              DATE GENERATED ALWAYS AS (CASE period_kind
+                                WHEN 'day' THEN period_start
+                                WHEN 'week' THEN period_start + 6
+                                ELSE (period_start + interval '1 month' - interval '1 day')::date END) STORED,
+    session_source          TEXT NOT NULL,
+    sessions                BIGINT NOT NULL DEFAULT 0,
+    engaged_sessions        BIGINT NOT NULL DEFAULT 0,
+    total_users             BIGINT NOT NULL DEFAULT 0,
+    engagement_rate         NUMERIC,    -- 0-1
+    avg_engagement          NUMERIC,    -- seconds per session (userEngagementDuration / sessions)
+    event_count             BIGINT NOT NULL DEFAULT 0,
+    key_events              NUMERIC NOT NULL DEFAULT 0,
+    session_key_event_rate  NUMERIC,    -- 0-1
+    total_revenue           NUMERIC NOT NULL DEFAULT 0,
+    is_partial              BOOLEAN NOT NULL DEFAULT false,
+    run_id                  TEXT,
+    loaded_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (period_kind <> 'week'  OR extract(isodow FROM period_start) = 1),
+    CHECK (period_kind <> 'month' OR extract(day FROM period_start) = 1),
+    PRIMARY KEY (client_id, period_kind, period_start, session_source)
+);
+
+-- GSC by query x page x device x country, per day / week / month. GSC
+-- drops anonymized queries at this grain, so summing it UNDER-counts
+-- clicks / impressions - headline numbers come from gsc_totals. The hash
+-- is computed by Postgres (NULL dims = '').
+CREATE TABLE IF NOT EXISTS gsc_by_query_page (
+    client_id     INT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    site_url      TEXT NOT NULL,
+    period_kind   TEXT NOT NULL CHECK (period_kind IN ('day', 'week', 'month')),
+    period_start  DATE NOT NULL,
+    period_end    DATE GENERATED ALWAYS AS (CASE period_kind
+                      WHEN 'day' THEN period_start
+                      WHEN 'week' THEN period_start + 6
+                      ELSE (period_start + interval '1 month' - interval '1 day')::date END) STORED,
+    search_type   TEXT NOT NULL DEFAULT 'web',
+    query         TEXT,
+    page          TEXT,
+    device        TEXT,
+    country       TEXT,
+    row_hash      TEXT GENERATED ALWAYS AS (md5(
+                      coalesce(query, '') || '|' || coalesce(page, '') || '|' ||
+                      coalesce(device, '') || '|' || coalesce(country, ''))) STORED,
+    clicks        BIGINT NOT NULL DEFAULT 0,
+    impressions   BIGINT NOT NULL DEFAULT 0,
+    ctr           DOUBLE PRECISION,     -- 0-1 as the API returns it
+    position      DOUBLE PRECISION,
+    is_partial    BOOLEAN NOT NULL DEFAULT false,
+    run_id        TEXT,
+    loaded_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (period_kind <> 'week'  OR extract(isodow FROM period_start) = 1),
+    CHECK (period_kind <> 'month' OR extract(day FROM period_start) = 1),
+    PRIMARY KEY (client_id, period_kind, period_start, search_type, row_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_gsc_by_query_page_page
+    ON gsc_by_query_page (client_id, period_kind, page, period_start);
+
+-- GSC totals with NO dimensions, per day / week / month - the numbers the
+-- Search Console UI shows. Use this for clicks / impressions / CTR / position.
+CREATE TABLE IF NOT EXISTS gsc_totals (
+    client_id     INT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    site_url      TEXT NOT NULL,
+    period_kind   TEXT NOT NULL CHECK (period_kind IN ('day', 'week', 'month')),
+    period_start  DATE NOT NULL,
+    period_end    DATE GENERATED ALWAYS AS (CASE period_kind
+                      WHEN 'day' THEN period_start
+                      WHEN 'week' THEN period_start + 6
+                      ELSE (period_start + interval '1 month' - interval '1 day')::date END) STORED,
+    search_type   TEXT NOT NULL DEFAULT 'web',
+    clicks        BIGINT NOT NULL DEFAULT 0,
+    impressions   BIGINT NOT NULL DEFAULT 0,
+    ctr           DOUBLE PRECISION,
+    position      DOUBLE PRECISION,
+    is_partial    BOOLEAN NOT NULL DEFAULT false,
+    run_id        TEXT,
+    loaded_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (period_kind <> 'week'  OR extract(isodow FROM period_start) = 1),
+    CHECK (period_kind <> 'month' OR extract(day FROM period_start) = 1),
+    PRIMARY KEY (client_id, period_kind, period_start, search_type)
+);
+
+-- Merchant Center: daily snapshot of products that are disapproved or not
+-- eligible in at least one destination. A product missing from a day's
+-- snapshot was fine that day. Weekly / monthly: gmc_disapproved_by_period.
+CREATE TABLE IF NOT EXISTS gmc_disapproved_products (
+    client_id      INT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    account_id     TEXT NOT NULL,
+    snapshot_date  DATE NOT NULL,
+    product_id     TEXT NOT NULL,       -- e.g. online:en:US:SKU123
+    offer_id       TEXT,
+    title          TEXT,
+    status         TEXT,                -- Merchant API aggregated status: NOT_ELIGIBLE_OR_DISAPPROVED | ELIGIBLE_LIMITED
+    item_issues    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    run_id         TEXT,
+    loaded_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (client_id, snapshot_date, product_id)
+);
+
+-- Shopify: one row per order, upserted on order_id (orders change after
+-- they're placed - refunds, fulfilment, cancellations). The referrer /
+-- landing / UTM / app columns are what tell AI-assistant sales (ChatGPT
+-- etc.) apart; customer_journey keeps the full customerJourneySummary.
+-- Daily / weekly / monthly sales: shopify_sales_by_period.
+CREATE TABLE IF NOT EXISTS shopify_orders (
+    client_id            INT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    shop                 TEXT NOT NULL,
+    order_id             TEXT NOT NULL,     -- gid://shopify/Order/...
+    order_name           TEXT,              -- e.g. #1001
+    created_at           TIMESTAMPTZ,
+    updated_at           TIMESTAMPTZ,
+    processed_at         TIMESTAMPTZ,
+    cancelled_at         TIMESTAMPTZ,
+    is_test              BOOLEAN,
+    source_name          TEXT,
+    app_name             TEXT,              -- order.app.name (e.g. Online Store, ChatGPT)
+    sales_channel        TEXT,              -- channelInformation.channelDefinition.channelName
+    currency             TEXT,
+    financial_status     TEXT,
+    fulfillment_status   TEXT,
+    total_price          NUMERIC,
+    current_total_price  NUMERIC,
+    subtotal_price       NUMERIC,
+    total_discounts      NUMERIC,
+    total_tax            NUMERIC,
+    total_shipping       NUMERIC,
+    total_refunded       NUMERIC,
+    referrer_url         TEXT,              -- last visit before the order
+    landing_page_url     TEXT,
+    utm_source           TEXT,
+    utm_medium           TEXT,
+    utm_campaign         TEXT,
+    customer_journey     JSONB,
+    run_id               TEXT,
+    loaded_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (client_id, order_id)
+);
+CREATE INDEX IF NOT EXISTS shopify_orders_client_created_idx ON shopify_orders (client_id, created_at);
+
+-- One row per client per sync run, so a gap in the tables above can be
+-- explained (like ai_visibility_rejects does for AI visibility).
+-- results: {"ga4": {"day": {"status", "rows", "from", "to", "error"},
+--                   "week": {...}, "month": {...}}, "gsc": {...}, ...}
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+    run_id       TEXT NOT NULL,             -- n8n execution id
+    client_id    INT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    status       TEXT NOT NULL CHECK (status IN ('success', 'partial', 'failed', 'nothing_to_do')),
+    started_at   TIMESTAMPTZ,
+    finished_at  TIMESTAMPTZ,
+    results      JSONB,
+    PRIMARY KEY (run_id, client_id)
+);
+CREATE INDEX IF NOT EXISTS pipeline_runs_finished_idx ON pipeline_runs (finished_at DESC);
+
+-- Shopify sales per day / week / month, in the client's timezone (from
+-- client_sync_config, else UTC), by the day the order was placed. Test
+-- orders are left out; cancelled orders are counted separately and not
+-- in the sales sums. total_sales = what customers paid at checkout (incl.
+-- tax and shipping); current_total_sales = after refunds and edits.
+-- ai_* = orders whose referrer, UTM source or app names an AI assistant.
+CREATE OR REPLACE VIEW shopify_sales_by_period AS
+WITH o AS (
+    SELECT o.client_id, o.currency, o.cancelled_at, o.total_price,
+           o.current_total_price, o.total_discounts, o.total_refunded,
+           (o.created_at AT TIME ZONE coalesce(s.timezone, 'UTC'))::date AS local_date,
+           (coalesce(o.referrer_url, '') || ' ' || coalesce(o.utm_source, '') || ' ' ||
+            coalesce(o.app_name, '')) ~* '(chatgpt|openai|perplexity|gemini|copilot|claude)' AS is_ai
+    FROM shopify_orders o
+    LEFT JOIN client_sync_config s ON s.client_id = o.client_id
+    WHERE NOT coalesce(o.is_test, false) AND o.created_at IS NOT NULL
+), p AS (
+    SELECT 'day' AS period_kind, local_date AS period_start, local_date AS period_end, o.* FROM o
+    UNION ALL
+    SELECT 'week', date_trunc('week', local_date)::date, date_trunc('week', local_date)::date + 6, o.* FROM o
+    UNION ALL
+    SELECT 'month', date_trunc('month', local_date)::date,
+           (date_trunc('month', local_date) + interval '1 month' - interval '1 day')::date, o.* FROM o
+)
+SELECT client_id, period_kind, period_start, period_end, currency,
+       count(*) FILTER (WHERE cancelled_at IS NULL)                          AS orders,
+       count(*) FILTER (WHERE cancelled_at IS NOT NULL)                      AS cancelled_orders,
+       sum(total_price) FILTER (WHERE cancelled_at IS NULL)                  AS total_sales,
+       sum(current_total_price) FILTER (WHERE cancelled_at IS NULL)          AS current_total_sales,
+       sum(total_discounts) FILTER (WHERE cancelled_at IS NULL)              AS discounts,
+       sum(total_refunded)                                                   AS refunded,
+       count(*) FILTER (WHERE is_ai AND cancelled_at IS NULL)                AS ai_orders,
+       sum(current_total_price) FILTER (WHERE is_ai AND cancelled_at IS NULL) AS ai_current_total_sales
+FROM p
+GROUP BY client_id, period_kind, period_start, period_end, currency;
+
+-- Merchant Center problems per day / week / month, split by severity:
+--   disapproved = NOT_ELIGIBLE_OR_DISAPPROVED (not shown at all somewhere),
+--   limited     = ELIGIBLE_LIMITED (shown, but not in every country /
+--                 placement) - a weaker problem, kept out of the
+--                 disapproved count.
+-- products_* = products with that status on at least one snapshot in the
+-- period; *_at_end = on the period's last snapshot. A product that was
+-- disapproved one day and limited another counts in both. snapshot_days
+-- shows how many daily snapshots the period actually has.
+CREATE OR REPLACE VIEW gmc_disapproved_by_period AS
+WITH p AS (
+    SELECT 'day' AS period_kind, snapshot_date AS period_start, snapshot_date AS period_end, g.*
+    FROM gmc_disapproved_products g
+    UNION ALL
+    SELECT 'week', date_trunc('week', snapshot_date)::date, date_trunc('week', snapshot_date)::date + 6, g.*
+    FROM gmc_disapproved_products g
+    UNION ALL
+    SELECT 'month', date_trunc('month', snapshot_date)::date,
+           (date_trunc('month', snapshot_date) + interval '1 month' - interval '1 day')::date, g.*
+    FROM gmc_disapproved_products g
+), l AS (
+    SELECT p.*, max(snapshot_date) OVER (PARTITION BY client_id, period_kind, period_start) AS last_snapshot
+    FROM p
+)
+SELECT client_id, period_kind, period_start, period_end,
+       count(DISTINCT product_id) FILTER (WHERE status = 'NOT_ELIGIBLE_OR_DISAPPROVED') AS products_disapproved,
+       count(DISTINCT product_id) FILTER (WHERE status = 'ELIGIBLE_LIMITED')            AS products_limited,
+       count(DISTINCT product_id) FILTER (WHERE status = 'NOT_ELIGIBLE_OR_DISAPPROVED'
+                                            AND snapshot_date = last_snapshot)          AS products_disapproved_at_end,
+       count(DISTINCT product_id) FILTER (WHERE status = 'ELIGIBLE_LIMITED'
+                                            AND snapshot_date = last_snapshot)          AS products_limited_at_end,
+       count(DISTINCT product_id)                                         AS products_flagged,
+       count(DISTINCT snapshot_date)                                      AS snapshot_days,
+       max(snapshot_date)                                                 AS last_snapshot_date
+FROM l
+GROUP BY client_id, period_kind, period_start, period_end;
+
 -- Convenience views for ad-hoc querying (psql / DB console). No app code
 -- reads them. Copied from the live DB; CREATE OR REPLACE keeps re-runs safe
 -- as long as the column list stays the same.
