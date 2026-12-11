@@ -24,7 +24,8 @@ Both servers run on the DigitalOcean droplet from `/root/database-AEO`.
 | `ingest_*.py` | Loaders, one per source (see below). |
 | `ai_visibility_quality.py` | Rules for AI-visibility rows: what the n8n endpoint refuses, the `quality_flags` tags, the weekly completeness check. |
 | `client_context.py` | Shared embed + upsert helpers for brand-context docs. |
-| `analyze_comments.py`, `comment_insights.py` | LLM pass over research comments, then topic clustering + content-gap finder. |
+| `analyze_comments.py`, `comment_insights.py` | LLM pass over research comments (`--workers N` for parallel batches; prints token usage), then topic clustering + content-gap finder. |
+| `client_questions.py` | Client-ready question list: groups a client's thousands of research questions into near-duplicates, ranks by how many people ask, has an LLM (gpt-4.1) drop junk and rewrite each group as one clean question. Run locally (embedding needs more RAM than the droplet has). |
 | `client_report.py` | Terminal lookup: AI visibility summary + Shopify report for one client. |
 | `clients_snapshot.json` | Snapshot of the current client list. |
 | `deploy/` | systemd unit for the dashboard + install notes. |
@@ -70,7 +71,8 @@ code is in git history before that date.
 | `gsc_weekly` | Search Console totals per period (weekly or monthly, keyed on the full window): clicks / impressions / CTR / position, plus branded vs non-branded split and AI-features impressions in `metrics`. `metrics.internal_only` holds concern-query totals - never client-facing | `ingest_gsc_weekly.py` |
 | `gsc_breakdowns` | One row per item of a GSC breakdown per period: `kind` = page, query_branded, query_nonbranded, country, device, search_appearance, ai_features_page / _country / _device, query_concern. `internal_only` = true for query_concern | `ingest_gsc_weekly.py` |
 | `research_sources` / `research_comments` | YouTube videos / Reddit threads and their comments | `ingest_reddit_csv.py`, `ingest_youtube_csv.py`, upload box, n8n |
-| `research_comment_analysis` | LLM-extracted questions, sentiment, topic tags per comment | `analyze_comments.py` |
+| `research_comment_analysis` | LLM-extracted questions, sentiment, topic tags per comment. `prompt_version`: `v1` = original prompt (every row before 2026-12-11, loose question detection - counts rhetorical, thread-dependent and statement-turned-question comments), `v2` = stricter questions. Old rows are kept as v1 on purpose; filter on `prompt_version` when comparing question counts | `analyze_comments.py` |
+| `client_questions` / `v_client_questions` (view) | Curated top questions per client (default 50): clean question, theme, intent, competitors, people asking, upvotes, example + member comment ids. One run per build (`run_at`); the view shows each client's latest run | `client_questions.py` |
 | `client_contexts` | Whole brand-context markdown docs + 384-dim embeddings | `ingest_client_context.py`, MCP `ingest_client_context` |
 | `ga4_daily_source` | Daily GA4 sessions / engagement / key events / revenue per session source (where AI-assistant traffic shows up) | `<client>-ga4-source-daily-*` file exports (loader not in this repo). File history only - the sync writes `ga4_by_source` |
 | `gsc_range_reports` | Raw GSC exports for a date range (columns + rows as JSON), `report_kind` = search / ai_features | external load (loader not in this repo) |
@@ -304,7 +306,8 @@ alone isn't enough - the next n8n run or upload brings it back:
 ## Backup tables (`archive.*_backup_*`)
 
 The live DB keeps snapshot tables in the `archive` schema (moved there
-from `public` on 2026-11-19), named `<table>_backup_<what happened>`,
+from `public` on 2026-11-19; the `*_20261124` ones followed on
+2026-12-11), named `<table>_backup_<what happened>`,
 e.g. `clients_backup_merge89` or
 `ai_visibility_checks_backup_removed_babyrx_livingwell_20261111`. Each is
 a copy taken right before a merge (`merge<id>`), removal
@@ -321,5 +324,3 @@ Older ones still have the pre-rename `competitor_analysis` column.
   or add auth before exposing them.
 - **The analytics sync tables are not read by anything yet.** The
   dashboard and MCP tools still read the weekly tables.
-- **12 backup tables are still in `public`** (`ga4_weekly_backup_*_20261124`,
-  `shopify_weekly_backup_*_20261124`) - move them to `archive`.

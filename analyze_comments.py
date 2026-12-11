@@ -5,6 +5,7 @@ output.
 
     python analyze_comments.py --client outdoor-vitals
     python analyze_comments.py --client outdoor-vitals --limit 50
+    python analyze_comments.py --client outdoor-vitals --workers 8
     python analyze_comments.py --client outdoor-vitals --reanalyze
 
 Only comments with no research_comment_analysis row yet are processed,
@@ -22,6 +23,7 @@ import argparse
 import json
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -33,6 +35,10 @@ load_dotenv()
 
 MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 BATCH_SIZE = 25
+# Bump when SYSTEM_PROMPT changes meaning, so rows from different prompts can be
+# told apart (research_comment_analysis.prompt_version). v1 = original prompt
+# (all rows before 2026-12-11); v2 = stricter question detection.
+PROMPT_VERSION = "v2"
 MIN_BODY_LEN = 8
 DELETED = {"[deleted]", "[removed]"}
 
@@ -96,7 +102,8 @@ _client = None
 def _openai() -> OpenAI:
     global _client
     if _client is None:
-        _client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
+        # extra retries: with --workers, 429 rate-limit responses are expected
+        _client = OpenAI(api_key=os.environ["OPENAI_API_KEY"], max_retries=6)
     return _client
 
 
@@ -127,13 +134,31 @@ RESULT_SCHEMA = {
 SYSTEM_PROMPT = (
     "You analyze online comments (Reddit/YouTube) about a brand's product niche. "
     "For each comment, determine: "
-    "(1) is_question - true only if the commenter is themselves asking something, "
-    "seeking an answer from others. A comment that merely REFERENCES a question or "
-    "answer you can't see (e.g. 'that's a good question', 'thanks for answering') is "
-    "NOT itself a question - set is_question=false and question_text=null in that "
-    "case, even if it contains a question mark or the word 'question'. When true, "
-    "question_text is that question rewritten as a clear, standalone sentence - "
-    "never a meta-question like 'what is the question being asked'. "
+    "(1) is_question - true only if ALL of these hold: "
+    "(a) the commenter is genuinely seeking information, advice or a recommendation "
+    "from others - a direct question, or a clear request such as 'anyone know a good "
+    "X?' or 'looking for recommendations for Y'; "
+    "(b) it is not rhetorical, sarcastic, or an expression of opinion, surprise or "
+    "agreement phrased with a question mark ('who even buys this?', 'doesn't sound "
+    "like a good experience?', 'right?', 'are you kidding?'); "
+    "(c) someone with no access to the thread could understand what is being asked "
+    "- if the subject is only in the post or a parent comment it is false: 'what "
+    "happened here?', 'which one?', 'how much?', 'source?', 'what about the blue "
+    "one?', 'how long did it last?', 'same question here', 'wondering this too'; "
+    "(d) it is about the product, brand, niche or a related practical topic, not "
+    "pure social chatter ('are you ok?', 'how is she doing now?', 'where do you "
+    "live?'). "
+    "A statement is never a question: do NOT turn a statement, answer, complaint, "
+    "decision, wish or opinion into a question. Wrong: 'I'm taking my business "
+    "elsewhere' -> 'Should I take my business elsewhere?'; 'this video convinced me I "
+    "need new boots' -> 'Should I get new boots?'; 'you can order it from Amazon' -> "
+    "'Can you order it from Amazon?'. A comment that merely references a question or "
+    "answer ('good question', 'thanks for answering') is false. When unsure, choose "
+    "false. "
+    "When true, question_text is the commenter's own question, rewritten only enough "
+    "to stand alone (resolve 'it'/'this' to a subject the comment itself names); keep "
+    "their meaning, add nothing they did not ask, and if they ask several things keep "
+    "the main one. When false, question_text is null. "
     "(2) sentiment toward whichever brand/product is being discussed, and "
     "sentiment_target - the specific brand, product, or company PROPER NAME if one "
     "is explicitly mentioned (e.g. 'Zpacks', 'Dudley DeBosier'). Do NOT use a "
@@ -180,7 +205,7 @@ def fetch_unanalyzed(cur, client_id: int, limit, reanalyze: bool):
 
 def analyze_batch(batch: list) -> tuple:
     """One OpenAI call covering up to BATCH_SIZE comments. Returns
-    (valid_results, dropped_ids).
+    (valid_results, dropped_ids, (input_tokens, output_tokens)).
 
     Strict JSON-schema mode only enforces the *shape* of each result -
     it does not guarantee exactly one result per input id. The model can
@@ -208,7 +233,9 @@ def analyze_batch(batch: list) -> tuple:
     raw_results = json.loads(resp.choices[0].message.content)["results"]
     by_id = {r["id"]: r for r in raw_results if r["id"] in input_ids}
     dropped_ids = input_ids - set(by_id)
-    return list(by_id.values()), dropped_ids
+    u = resp.usage
+    usage = (u.prompt_tokens, u.completion_tokens) if u else (0, 0)
+    return list(by_id.values()), dropped_ids, usage
 
 
 def _no_nul(s):
@@ -225,9 +252,9 @@ def _store_result(cur, client_id: int, r: dict):
         """
         INSERT INTO research_comment_analysis
             (comment_id, client_id, is_question, question_text, sentiment,
-             sentiment_target, topics, model)
+             sentiment_target, topics, model, prompt_version)
         VALUES (%(comment_id)s, %(client_id)s, %(is_q)s, %(qtext)s, %(sentiment)s,
-                %(target)s, %(topics)s, %(model)s)
+                %(target)s, %(topics)s, %(model)s, %(prompt_version)s)
         ON CONFLICT (comment_id) DO UPDATE SET
             is_question      = EXCLUDED.is_question,
             question_text    = EXCLUDED.question_text,
@@ -235,6 +262,7 @@ def _store_result(cur, client_id: int, r: dict):
             sentiment_target = EXCLUDED.sentiment_target,
             topics           = EXCLUDED.topics,
             model            = EXCLUDED.model,
+            prompt_version   = EXCLUDED.prompt_version,
             analyzed_at       = now()
         """,
         {
@@ -246,12 +274,13 @@ def _store_result(cur, client_id: int, r: dict):
             "target": _no_nul(r["sentiment_target"]),
             "topics": Jsonb([_no_nul(t) for t in r["topics"]]),
             "model": MODEL,
+            "prompt_version": PROMPT_VERSION,
         },
     )
 
 
 def analyze_comments(client_slug: str, limit: int = None, reanalyze: bool = False,
-                     batch_size: int = BATCH_SIZE) -> dict:
+                     batch_size: int = BATCH_SIZE, workers: int = 1) -> dict:
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT id, name FROM clients WHERE slug = %(s)s", {"s": client_slug})
@@ -266,39 +295,54 @@ def analyze_comments(client_slug: str, limit: int = None, reanalyze: bool = Fals
     by_id = {r["id"]: r for r in candidates}
 
     analyzed = questions_found = batches_run = 0
+    tokens_in = tokens_out = 0
+    total_batches = -(-len(candidates) // batch_size)
     errors = []
     dropped_ids = set()
 
+    def process_batch(batch):
+        """API call + DB write for one batch. Runs in a worker thread, so it
+        touches no shared state: returns (results, dropped_ids, tokens, error)
+        for the main thread to tally."""
+        try:
+            results, dropped, tokens = analyze_batch(batch)
+        except Exception as e:
+            return [], {r["id"] for r in batch}, None, f"batch starting at comment {batch[0]['id']}: {e}"
+        try:
+            with get_conn() as conn:
+                with conn.cursor() as cur:
+                    for r in results:
+                        _store_result(cur, client_id, r)
+        except Exception as e:
+            # transient connection hiccup during the write, not the API
+            # call - nothing in this batch committed (one transaction
+            # per batch), so these ids genuinely need re-processing,
+            # not just a lost stat count
+            return ([], set(dropped) | {r["id"] for r in results}, tokens,
+                    f"DB write failed for batch starting at comment {batch[0]['id']}: {e}")
+        return results, set(dropped), tokens, None
+
     def run_pass(items):
-        nonlocal analyzed, questions_found, batches_run
+        nonlocal analyzed, questions_found, batches_run, tokens_in, tokens_out
         still_dropped = set()
-        for i in range(0, len(items), batch_size):
-            batch = items[i:i + batch_size]
-            try:
-                results, dropped = analyze_batch(batch)
-            except Exception as e:
-                errors.append(f"batch starting at comment {batch[0]['id']}: {e}")
-                still_dropped.update(r["id"] for r in batch)
-                continue
-            batches_run += 1
-            still_dropped.update(dropped)
-            try:
-                with get_conn() as conn:
-                    with conn.cursor() as cur:
-                        for r in results:
-                            _store_result(cur, client_id, r)
-            except Exception as e:
-                # transient connection hiccup during the write, not the API
-                # call - nothing in this batch committed (one transaction
-                # per batch), so these ids genuinely need re-processing,
-                # not just a lost stat count
-                errors.append(f"DB write failed for batch starting at comment {batch[0]['id']}: {e}")
-                still_dropped.update(r["id"] for r in results)
-                continue
-            for r in results:
-                analyzed += 1
-                if r["is_question"]:
-                    questions_found += 1
+        batches = [items[i:i + batch_size] for i in range(0, len(items), batch_size)]
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            for fut in as_completed([pool.submit(process_batch, b) for b in batches]):
+                results, dropped, tokens, error = fut.result()
+                still_dropped.update(dropped)
+                if tokens:
+                    batches_run += 1
+                    tokens_in += tokens[0]
+                    tokens_out += tokens[1]
+                    if batches_run % 20 == 0:
+                        print(f"[{client_slug}] batch {batches_run}/{total_batches}  "
+                              f"tokens in={tokens_in:,} out={tokens_out:,}  errors={len(errors)}", flush=True)
+                if error:
+                    errors.append(error)
+                for r in results:
+                    analyzed += 1
+                    if r["is_question"]:
+                        questions_found += 1
         return still_dropped
 
     dropped_ids = run_pass(candidates)
@@ -315,7 +359,10 @@ def analyze_comments(client_slug: str, limit: int = None, reanalyze: bool = Fals
         "analyzed": analyzed,
         "questions_found": questions_found,
         "batches_run": batches_run,
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
         "model": MODEL,
+        "prompt_version": PROMPT_VERSION,
         "errors": errors,
         "dropped_comment_ids": sorted(dropped_ids),
     }
@@ -327,10 +374,13 @@ def main():
     ap.add_argument("--limit", type=int, default=None, help="max comments to analyze this run")
     ap.add_argument("--reanalyze", action="store_true", help="re-analyze comments that already have a result")
     ap.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    ap.add_argument("--workers", type=int, default=1,
+                    help="batches sent to OpenAI at once (default 1); same cost, faster")
     args = ap.parse_args()
 
     result = analyze_comments(
         args.client, limit=args.limit, reanalyze=args.reanalyze, batch_size=args.batch_size,
+        workers=args.workers,
     )
     print(json.dumps(result, indent=2))
 
