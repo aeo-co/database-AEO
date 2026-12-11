@@ -389,6 +389,26 @@ END $$;
 --     rolls it up per week / month.
 -- =====================================================================
 
+-- True only for a real IANA timezone name (America/New_York, UTC, ...).
+-- Guards client_sync_config.timezone: one typo there would otherwise make
+-- shopify_sales_by_period fail for EVERY client ("time zone not
+-- recognized") and give n8n wrong dates. Checked against Postgres's own
+-- list rather than by trying AT TIME ZONE, which also accepts POSIX
+-- strings like '+05' that n8n doesn't understand.
+CREATE OR REPLACE FUNCTION is_valid_timezone(tz TEXT) RETURNS BOOLEAN
+LANGUAGE sql STABLE AS $$
+    SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = tz)
+$$;
+
+-- Keeps updated_at current on every UPDATE, including hand edits in a
+-- DB console (the n8n upsert template sets it too).
+CREATE OR REPLACE FUNCTION set_updated_at() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.updated_at := now();
+    RETURN NEW;
+END $$;
+
 -- Which clients the sync pulls, from where. One row per synced client;
 -- a client with no row here is not synced. Never put secrets in this
 -- table - shopify_secret_ref is the *name* of a credential in n8n /
@@ -396,7 +416,8 @@ END $$;
 CREATE TABLE IF NOT EXISTS client_sync_config (
     client_id               INT PRIMARY KEY REFERENCES clients(id) ON DELETE CASCADE,
     is_active               BOOLEAN NOT NULL DEFAULT true,
-    timezone                TEXT NOT NULL DEFAULT 'UTC',     -- IANA name, e.g. America/New_York
+    timezone                TEXT NOT NULL DEFAULT 'UTC'      -- IANA name, e.g. America/New_York
+        CONSTRAINT client_sync_config_timezone_valid CHECK (is_valid_timezone(timezone)),
     enabled_sources         TEXT[] NOT NULL DEFAULT '{}'
         CHECK (enabled_sources <@ ARRAY['ga4', 'gsc', 'gmc', 'shopify']),
     ga4_property_id         TEXT CHECK (ga4_property_id ~ '^[0-9]+$'),
@@ -409,6 +430,20 @@ CREATE TABLE IF NOT EXISTS client_sync_config (
     created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at              TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- For a DB where client_sync_config was created before the timezone check
+-- existed. Fails loudly if a row already holds a bad timezone - fix that
+-- row, then re-run. No-op once the constraint exists.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'client_sync_config_timezone_valid') THEN
+        ALTER TABLE client_sync_config ADD CONSTRAINT client_sync_config_timezone_valid
+            CHECK (is_valid_timezone(timezone));
+    END IF;
+END $$;
+DROP TRIGGER IF EXISTS client_sync_config_set_updated_at ON client_sync_config;
+CREATE TRIGGER client_sync_config_set_updated_at
+    BEFORE UPDATE ON client_sync_config
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 -- GA4 by channel group x landing page, per day / week / month. The hash
 -- is computed by Postgres - inserts leave landing_page_hash out.
@@ -600,19 +635,50 @@ CREATE TABLE IF NOT EXISTS pipeline_runs (
 );
 CREATE INDEX IF NOT EXISTS pipeline_runs_finished_idx ON pipeline_runs (finished_at DESC);
 
+-- True when an order came from an AI assistant. Matches the assistants'
+-- own sites rather than any mention of a word, so gemini.com (a crypto
+-- exchange) or claudes-kitchen.com don't count:
+--   * referrer host is (a subdomain of) chatgpt.com, openai.com,
+--     perplexity.ai, gemini.google.com, bard.google.com,
+--     copilot.microsoft.com or claude.ai;
+--   * or utm_source is exactly one of the assistants' names / domains;
+--   * or the ordering app's name contains an assistant's name as a word
+--     (e.g. ChatGPT agentic checkout).
+-- Shared rule: use it anywhere AI-assistant sales are counted.
+CREATE OR REPLACE FUNCTION is_ai_order(referrer_url TEXT, utm_source TEXT, app_name TEXT)
+RETURNS BOOLEAN LANGUAGE sql IMMUTABLE AS $$
+    SELECT coalesce(
+               substring(lower(referrer_url) FROM '^(?:[a-z][a-z0-9+.-]*://)?([^/:?#@]+)')
+               ~ '(^|\.)(chatgpt\.com|openai\.com|perplexity\.ai|gemini\.google\.com|bard\.google\.com|copilot\.microsoft\.com|claude\.ai)$',
+               false)
+        OR coalesce(lower(btrim(utm_source)) IN (
+               'chatgpt', 'chatgpt.com', 'openai', 'openai.com', 'chat.openai.com',
+               'perplexity', 'perplexity.ai', 'gemini', 'gemini.google.com',
+               'copilot', 'copilot.microsoft.com', 'claude', 'claude.ai'), false)
+        OR coalesce(app_name ~* '\m(chatgpt|openai|perplexity|copilot|gemini|claude)\M', false)
+$$;
+
+-- The two views below are dropped and re-created on every migrate:
+-- CREATE OR REPLACE VIEW can't rename, remove or reorder columns, so
+-- changing one would otherwise abort the whole migration. Nothing depends
+-- on them; if something ever does, this DROP will say so.
+DROP VIEW IF EXISTS shopify_sales_by_period;
+DROP VIEW IF EXISTS gmc_disapproved_by_period;
+
 -- Shopify sales per day / week / month, in the client's timezone (from
 -- client_sync_config, else UTC), by the day the order was placed. Test
--- orders are left out; cancelled orders are counted separately and not
--- in the sales sums. total_sales = what customers paid at checkout (incl.
--- tax and shipping); current_total_sales = after refunds and edits.
--- ai_* = orders whose referrer, UTM source or app names an AI assistant.
-CREATE OR REPLACE VIEW shopify_sales_by_period AS
+-- orders are left out. Cancelled orders are only counted in
+-- cancelled_orders - every money column (sales, discounts, refunds)
+-- leaves them out, so total_sales - refunded lines up with
+-- current_total_sales. total_sales = what customers paid at checkout
+-- (incl. tax and shipping); current_total_sales = after refunds and edits.
+-- ai_* = orders where is_ai_order() is true.
+CREATE VIEW shopify_sales_by_period AS
 WITH o AS (
     SELECT o.client_id, o.currency, o.cancelled_at, o.total_price,
            o.current_total_price, o.total_discounts, o.total_refunded,
            (o.created_at AT TIME ZONE coalesce(s.timezone, 'UTC'))::date AS local_date,
-           (coalesce(o.referrer_url, '') || ' ' || coalesce(o.utm_source, '') || ' ' ||
-            coalesce(o.app_name, '')) ~* '(chatgpt|openai|perplexity|gemini|copilot|claude)' AS is_ai
+           is_ai_order(o.referrer_url, o.utm_source, o.app_name) AS is_ai
     FROM shopify_orders o
     LEFT JOIN client_sync_config s ON s.client_id = o.client_id
     WHERE NOT coalesce(o.is_test, false) AND o.created_at IS NOT NULL
@@ -630,7 +696,7 @@ SELECT client_id, period_kind, period_start, period_end, currency,
        sum(total_price) FILTER (WHERE cancelled_at IS NULL)                  AS total_sales,
        sum(current_total_price) FILTER (WHERE cancelled_at IS NULL)          AS current_total_sales,
        sum(total_discounts) FILTER (WHERE cancelled_at IS NULL)              AS discounts,
-       sum(total_refunded)                                                   AS refunded,
+       sum(total_refunded) FILTER (WHERE cancelled_at IS NULL)               AS refunded,
        count(*) FILTER (WHERE is_ai AND cancelled_at IS NULL)                AS ai_orders,
        sum(current_total_price) FILTER (WHERE is_ai AND cancelled_at IS NULL) AS ai_current_total_sales
 FROM p
@@ -645,7 +711,7 @@ GROUP BY client_id, period_kind, period_start, period_end, currency;
 -- period; *_at_end = on the period's last snapshot. A product that was
 -- disapproved one day and limited another counts in both. snapshot_days
 -- shows how many daily snapshots the period actually has.
-CREATE OR REPLACE VIEW gmc_disapproved_by_period AS
+CREATE VIEW gmc_disapproved_by_period AS
 WITH p AS (
     SELECT 'day' AS period_kind, snapshot_date AS period_start, snapshot_date AS period_end, g.*
     FROM gmc_disapproved_products g
@@ -672,6 +738,16 @@ SELECT client_id, period_kind, period_start, period_end,
        max(snapshot_date)                                                 AS last_snapshot_date
 FROM l
 GROUP BY client_id, period_kind, period_start, period_end;
+
+-- Dropping a view drops its grants, so give the n8n sync user (see README)
+-- read access again after every re-create. Skipped if that user doesn't
+-- exist yet.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'n8n_sync') THEN
+        GRANT SELECT ON shopify_sales_by_period, gmc_disapproved_by_period TO n8n_sync;
+    END IF;
+END $$;
 
 -- Convenience views for ad-hoc querying (psql / DB console). No app code
 -- reads them. Copied from the live DB; CREATE OR REPLACE keeps re-runs safe

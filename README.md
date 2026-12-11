@@ -93,7 +93,7 @@ and Merchant Center store raw data, and views roll it up per period.
 
 | Table / view | Holds |
 |---|---|
-| `client_sync_config` | Which clients are synced and from where: `enabled_sources` (ga4 / gsc / gmc / shopify), GA4 property id, GSC property, Merchant Center account, Shopify store + the *name* of its credential, timezone, `backfill_from`. No row = not synced |
+| `client_sync_config` | Which clients are synced and from where: `enabled_sources` (ga4 / gsc / gmc / shopify), GA4 property id, GSC property, Merchant Center account, Shopify store + the *name* of its credential, timezone (must be a real IANA name like `America/New_York` - anything else is refused), `backfill_from`. No row = not synced. `updated_at` changes on every edit |
 | `ga4_by_channel_page` | Sessions, engaged sessions, users, new users, key events, revenue by channel group x landing page, per day / week / month |
 | `ga4_by_source` | Sessions, engagement, users, events, key events, revenue by session source (AI-assistant traffic), per day / week / month |
 | `gsc_by_query_page` | Clicks / impressions / CTR / position by query x page x device x country, per day / week / month. GSC drops anonymized queries at this grain, so sums under-count - use `gsc_totals` for totals |
@@ -101,11 +101,13 @@ and Merchant Center store raw data, and views roll it up per period.
 | `gmc_disapproved_products` | Daily snapshot of disapproved / not-eligible Merchant Center products and their issues |
 | `gmc_disapproved_by_period` (view) | Per day / week / month: disapproved (`NOT_ELIGIBLE_OR_DISAPPROVED`) and limited (`ELIGIBLE_LIMITED`, shown only in some countries / placements) products, counted separately - at any point in the period and on its last snapshot - plus all flagged products and snapshot days |
 | `shopify_orders` | One row per order (upserted - refunds and fulfilment change it), with app, sales channel, referrer, landing page and UTMs from the customer journey |
-| `shopify_sales_by_period` (view) | Per day / week / month in the client's timezone: orders, cancelled orders, total and current (after refunds) sales, discounts, refunds, AI-assistant orders and sales |
+| `shopify_sales_by_period` (view) | Per day / week / month in the client's timezone: orders, cancelled orders, total and current (after refunds) sales, discounts, refunds, AI-assistant orders and sales. Cancelled orders are left out of every money column, so total sales - refunds = current sales. AI-assistant orders are decided by `is_ai_order(referrer_url, utm_source, app_name)`: the assistants' own sites (chatgpt.com, openai.com, perplexity.ai, gemini.google.com, copilot.microsoft.com, claude.ai), their exact UTM sources, or an assistant app - use the same function wherever AI sales are counted |
 | `pipeline_runs` | One row per client per sync run: status and per-source / per-period row counts and errors |
 
 `landing_page_hash`, `row_hash` and `period_end` are computed by Postgres;
 inserts leave them out and upsert `ON CONFLICT` on the primary key.
+`migrate.py` drops and re-creates the two views each run (so their
+columns can change) and re-grants read access to the `n8n_sync` user.
 
 Every client foreign key is `ON DELETE CASCADE`. Re-running any loader
 on the same file updates rows rather than duplicating them.
