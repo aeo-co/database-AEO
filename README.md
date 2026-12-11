@@ -72,8 +72,40 @@ code is in git history before that date.
 | `research_sources` / `research_comments` | YouTube videos / Reddit threads and their comments | `ingest_reddit_csv.py`, `ingest_youtube_csv.py`, upload box, n8n |
 | `research_comment_analysis` | LLM-extracted questions, sentiment, topic tags per comment | `analyze_comments.py` |
 | `client_contexts` | Whole brand-context markdown docs + 384-dim embeddings | `ingest_client_context.py`, MCP `ingest_client_context` |
+| `ga4_daily_source` | Daily GA4 sessions / engagement / key events / revenue per session source (where AI-assistant traffic shows up) | `<client>-ga4-source-daily-*` file exports (loader not in this repo). File history only - the sync writes `ga4_by_source` |
+| `gsc_range_reports` | Raw GSC exports for a date range (columns + rows as JSON), `report_kind` = search / ai_features | external load (loader not in this repo) |
 | `website_categorisation` | Domain -> category lookup | external load |
 | `v_ai_visibility`, `v_ai_visibility_summary` (views) | Readable per-query rows / per-platform rollup for ad-hoc SQL; no app code uses them | `schema.sql` |
+
+**Analytics sync tables** - pulled from the APIs by the n8n "Multi-Client
+Analytics Sync" workflow, which writes straight to Postgres, as daily,
+weekly and monthly reports. Weeks are Monday-Sunday, months are calendar
+months. They sit alongside the file-based tables, which keep that history
+and its caveats.
+
+GA4 and GSC store a row per `period_kind` (`day` / `week` / `month`),
+each pulled for that exact range, because users, top-N lists and GSC's
+anonymized totals can't be added up from days. The writer sends
+`period_kind` + `period_start`; Postgres computes `period_end` and rejects
+a week not starting on a Monday or a month not starting on the 1st.
+`is_partial` marks a period that hadn't ended when it was pulled. Shopify
+and Merchant Center store raw data, and views roll it up per period.
+
+| Table / view | Holds |
+|---|---|
+| `client_sync_config` | Which clients are synced and from where: `enabled_sources` (ga4 / gsc / gmc / shopify), GA4 property id, GSC property, Merchant Center account, Shopify store + the *name* of its credential, timezone, `backfill_from`. No row = not synced |
+| `ga4_by_channel_page` | Sessions, engaged sessions, users, new users, key events, revenue by channel group x landing page, per day / week / month |
+| `ga4_by_source` | Sessions, engagement, users, events, key events, revenue by session source (AI-assistant traffic), per day / week / month |
+| `gsc_by_query_page` | Clicks / impressions / CTR / position by query x page x device x country, per day / week / month. GSC drops anonymized queries at this grain, so sums under-count - use `gsc_totals` for totals |
+| `gsc_totals` | Totals with no dimensions (what the Search Console UI shows), per day / week / month |
+| `gmc_disapproved_products` | Daily snapshot of disapproved / not-eligible Merchant Center products and their issues |
+| `gmc_disapproved_by_period` (view) | Per day / week / month: disapproved (`NOT_ELIGIBLE_OR_DISAPPROVED`) and limited (`ELIGIBLE_LIMITED`, shown only in some countries / placements) products, counted separately - at any point in the period and on its last snapshot - plus all flagged products and snapshot days |
+| `shopify_orders` | One row per order (upserted - refunds and fulfilment change it), with app, sales channel, referrer, landing page and UTMs from the customer journey |
+| `shopify_sales_by_period` (view) | Per day / week / month in the client's timezone: orders, cancelled orders, total and current (after refunds) sales, discounts, refunds, AI-assistant orders and sales |
+| `pipeline_runs` | One row per client per sync run: status and per-source / per-period row counts and errors |
+
+`landing_page_hash`, `row_hash` and `period_end` are computed by Postgres;
+inserts leave them out and upsert `ON CONFLICT` on the primary key.
 
 Every client foreign key is `ON DELETE CASCADE`. Re-running any loader
 on the same file updates rows rather than duplicating them.
@@ -287,6 +319,7 @@ Older ones still have the pre-rename `competitor_analysis` column.
 - **Read access is open.** Dashboard and MCP read endpoints have no auth;
   only writes check `UPLOAD_PASSPHRASE`. Keep the ports behind a firewall
   or add auth before exposing them.
-- **No live API pulls** from GA4 / GSC / Shopify - data arrives as
-  exported files or via n8n.
-- **No dashboard panel reads `gsc_weekly` yet** (the MCP tool does).
+- **The analytics sync tables are not read by anything yet.** The
+  dashboard and MCP tools still read the weekly tables.
+- **12 backup tables are still in `public`** (`ga4_weekly_backup_*_20261124`,
+  `shopify_weekly_backup_*_20261124`) - move them to `archive`.
