@@ -912,6 +912,11 @@ def research_questions_api(client: str, search: str = "", topic: str = "",
                                        platform=platform, limit=limit)
 
 
+@app.get("/api/research/client-questions")
+def research_client_questions_api(client: str, intent: str = "", theme: str = "", limit: int = 50):
+    return _mcp.get_client_questions(client, intent=intent, theme=theme, limit=limit)
+
+
 @app.get("/api/research/topics")
 def research_topics_api(client: str, platform: str = "", limit: int = 15):
     return _mcp.get_research_topics(client, platform=platform, limit=limit)

@@ -248,8 +248,13 @@ CREATE TABLE IF NOT EXISTS research_comment_analysis (
     topics JSONB NOT NULL DEFAULT '[]'::jsonb,
     model TEXT NOT NULL,                -- which model produced this row
     analyzed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    prompt_version TEXT NOT NULL DEFAULT 'v1', -- analyze_comments.PROMPT_VERSION;
+                                         -- v1 = original prompt (rows before
+                                         -- 2026-12-11), v2 = stricter questions
     UNIQUE (comment_id)
 );
+ALTER TABLE research_comment_analysis
+    ADD COLUMN IF NOT EXISTS prompt_version TEXT NOT NULL DEFAULT 'v1';
 
 -- The "-all-data.csv" report exports. These are NOT uniform across
 -- clients - each file has its own set of "=== Section Name ===" blocks,
@@ -300,6 +305,39 @@ CREATE INDEX IF NOT EXISTS idx_research_comments_source ON research_comments (so
 CREATE INDEX IF NOT EXISTS idx_research_comments_parent ON research_comments (platform, parent_external_id);
 CREATE INDEX IF NOT EXISTS idx_comment_analysis_client ON research_comment_analysis (client_id);
 CREATE INDEX IF NOT EXISTS idx_comment_analysis_questions ON research_comment_analysis (client_id) WHERE is_question;
+
+-- Client-ready question list (see client_questions.py): research questions
+-- grouped into near-duplicate groups, ranked by how many people ask and
+-- engagement, curated by an LLM into one clean question per group. Each
+-- build is one run (run_at); older runs are kept, the latest run per client
+-- is the current list (v_client_questions). member_comment_ids /
+-- example_comment_ids point at research_comments (soft refs, no FK - a
+-- comment deleted later just drops out of the examples).
+CREATE TABLE IF NOT EXISTS client_questions (
+    id SERIAL PRIMARY KEY,
+    client_id INT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    run_at TIMESTAMPTZ NOT NULL,
+    rank INT NOT NULL,
+    question TEXT NOT NULL,             -- clean, client-facing wording
+    theme TEXT,                         -- e.g. 'leather belts'
+    intent TEXT CHECK (intent IN ('buying', 'comparison', 'problem', 'how_to', 'product_info', 'other')),
+    competitors JSONB NOT NULL DEFAULT '[]'::jsonb,
+    askers INT NOT NULL,                -- distinct comment authors in the group
+    mentions INT NOT NULL,              -- comments in the group
+    total_score INT NOT NULL,           -- summed upvotes / likes
+    platforms JSONB NOT NULL DEFAULT '[]'::jsonb,
+    example_comment_ids INT[] NOT NULL DEFAULT '{}',
+    member_comment_ids INT[] NOT NULL DEFAULT '{}',
+    model TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (client_id, run_at, rank)
+);
+CREATE INDEX IF NOT EXISTS idx_client_questions_client_run ON client_questions (client_id, run_at DESC);
+
+CREATE OR REPLACE VIEW v_client_questions AS
+SELECT cq.*
+FROM client_questions cq
+WHERE cq.run_at = (SELECT max(run_at) FROM client_questions x WHERE x.client_id = cq.client_id);
 
 -- =====================================================================
 -- Tables that already existed on the live DB but were never in this file.
