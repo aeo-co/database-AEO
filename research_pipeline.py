@@ -40,7 +40,8 @@ When n8n has finished a URL, its last node reports back:
     {"passphrase": "...", "queue_id": 12, "comments_saved": 37, "error": null}
 That marks it done at once - including videos/threads with 0 comments,
 which leave nothing in research_sources and would otherwise be re-sent -
-or, with an error, re-queues it (failed after MAX_ATTEMPTS). Without the
+or, with an error, re-queues it (failed after MAX_ATTEMPTS). An error saying
+"no comments found" / "0 comments extracted" counts as done with 0 comments. Without the
 callback, reconcile's SENT_TIMEOUT_H check is the fallback.
 
 Only one run at a time: a Postgres advisory lock makes an overlapping run
@@ -49,6 +50,7 @@ exit straight away.
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -237,12 +239,18 @@ def reconcile(cur, client_id=None):
     return done
 
 
+# n8n's "no comments found" / "0 comments extracted" is a finished URL, not a failure.
+NO_COMMENTS_RE = re.compile(r"\b(no|0|zero)\s+comments?\b", re.I)
+
+
 def record_result(queue_id, comments_saved=None, error=None):
     """n8n's callback when it has finished one URL (POST
     /api/research/queue-result). Success marks it done straight away - even
     with 0 comments, which would otherwise look like a failure and be
     re-sent; an error re-queues it, or fails it after MAX_ATTEMPTS."""
     error = (error or "").strip() or None
+    if error and NO_COMMENTS_RE.search(error):
+        error, comments_saved = None, 0     # n8n reports an empty thread/video as an error
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """SELECT q.id, q.platform, q.external_id, q.attempts, q.status, c.slug
