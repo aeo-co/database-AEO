@@ -1659,6 +1659,77 @@ def get_research_sources(client: Any, platform: str = "", community: str = "",
             "sources": rows}
 
 
+def _comment_link(platform, url, external_id, permalink):
+    if platform == "reddit" and permalink:
+        return permalink if permalink.startswith("http") else "https://www.reddit.com" + permalink
+    if platform == "youtube" and url and external_id:
+        return f"{url}{'&' if '?' in url else '?'}lc={external_id}"
+    return url
+
+
+@mcp.tool()
+def get_client_questions(client: Any, intent: str = "", theme: str = "",
+                         limit: int = 50) -> dict:
+    """
+    The client-ready list of top customer questions (usually 50) built from
+    the client's Reddit / YouTube research by client_questions.py: thousands
+    of raw questions grouped into near-duplicates, junk removed, each
+    rewritten as one clean question and ranked by how many different people
+    ask it. Use this - not get_research_questions - for "what are the top
+    questions Groove Life's customers ask?", FAQ / content plans and client
+    reports. Each item has the question, theme, intent, competitors named,
+    people asking, upvotes, platforms and up to 3 real example comments
+    with links.
+    intent - only 'buying', 'comparison', 'problem', 'how_to',
+             'product_info' or 'other'.
+    theme - only questions whose theme contains this text, e.g. 'belts'.
+    """
+    intent = (intent or "").strip().lower()
+    if intent and intent not in ("buying", "comparison", "problem", "how_to", "product_info", "other"):
+        return {"error": "intent must be buying, comparison, problem, how_to, product_info, other or empty"}
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cli, err = _research_client(cur, client)
+            if err:
+                return err
+            cur.execute(
+                """SELECT rank, question, theme, intent, competitors, askers, mentions,
+                          total_score, platforms, example_comment_ids, run_at, model
+                     FROM v_client_questions
+                    WHERE client_id = %(c)s
+                      AND (%(i)s = '' OR intent = %(i)s)
+                      AND (%(t)s = '' OR theme ILIKE '%%' || %(t)s || '%%')
+                    ORDER BY rank LIMIT %(l)s""",
+                {"c": cli["id"], "i": intent, "t": (theme or "").strip(),
+                 "l": max(1, min(int(limit), 100))})
+            items = cur.fetchall()
+            if not items and not intent and not theme:
+                return {"client": cli["name"], "slug": cli["slug"],
+                        "note": "no curated question list yet - run client_questions.py "
+                                f"--client {cli['slug']}"}
+            ids = sorted({i for it in items for i in (it["example_comment_ids"] or [])})
+            examples = {}
+            if ids:
+                cur.execute(
+                    """SELECT rc.id, left(rc.body, 400) AS text, rc.score, rc.platform,
+                              rs.url, rs.title, rc.external_id, rc.raw->>'permalink' AS permalink
+                         FROM research_comments rc JOIN research_sources rs ON rs.id = rc.source_id
+                        WHERE rc.id = ANY(%s)""", (ids,))
+                for r in cur.fetchall():
+                    examples[r["id"]] = {
+                        "text": r["text"], "score": r["score"], "platform": r["platform"],
+                        "link": _comment_link(r["platform"], r["url"], r["external_id"], r["permalink"]),
+                        "source_title": r["title"]}
+    run_at = _iso(items[0]["run_at"]) if items else None
+    for it in items:
+        it["examples"] = [examples[i] for i in (it.pop("example_comment_ids") or []) if i in examples]
+        it.pop("run_at")
+        it.pop("model")
+    return {"client": cli["name"], "slug": cli["slug"], "built_at": run_at,
+            "filters": {k: v for k, v in {"intent": intent, "theme": theme}.items() if v} or None,
+            "questions": items}
+
+
 if __name__ == "__main__":
     import sys as _sys
     # Stdio transport for Claude Desktop (no URL needed — Claude launches

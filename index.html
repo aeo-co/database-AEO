@@ -342,6 +342,31 @@
   .chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; color: var(--text); }
   .chip button { background: none; border: none; color: var(--text-faint); cursor: pointer; padding: 0; font-size: 13px; }
   .sent { font-size: 11px; font-weight: 500; }
+  /* Top customer questions (curated list) */
+  .cq-filters { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 10px; }
+  .cq-filters select { margin-left: auto; }
+  .cq-list { list-style: none; margin: 0; padding: 0; }
+  .cq-list > li { padding: 12px 0; }
+  .cq-list > li + li { border-top: 1px solid var(--border-soft); }
+  .cq-top { display: grid; grid-template-columns: 28px 1fr auto; gap: 10px; align-items: baseline; }
+  .cq-rank { font-family: 'IBM Plex Mono', monospace; font-size: 12px; color: var(--text-faint); text-align: right; }
+  .cq-q { font-size: 14px; color: var(--text); line-height: 1.45; }
+  .cq-n { font-family: 'IBM Plex Mono', monospace; font-size: 12px; color: var(--accent); white-space: nowrap; }
+  .cq-meta { margin: 4px 0 0 38px; font-size: 11.5px; color: var(--text-faint); }
+  .cq-meta .intent { color: var(--text-muted); font-weight: 500; }
+  .cq-ex { margin: 6px 0 0 38px; }
+  .cq-ex summary { cursor: pointer; font-size: 12px; color: var(--text-muted); list-style: none; }
+  .cq-ex summary::-webkit-details-marker { display: none; }
+  .cq-ex summary::before { content: '+ '; font-family: 'IBM Plex Mono', monospace; }
+  .cq-ex[open] summary::before { content: '– '; }
+  .cq-ex summary:hover { color: var(--accent); }
+  .cq-ex ul { list-style: none; margin: 6px 0 0; padding: 0 0 0 12px; border-left: 2px solid var(--border); }
+  .cq-ex li { font-size: 12.5px; line-height: 1.5; color: var(--text-muted); padding: 4px 0; }
+  .cq-ex li a { color: var(--text-faint); font-size: 11.5px; text-decoration: none; border-bottom: 1px solid var(--border); }
+  .cq-ex li a:hover { color: var(--accent); }
+  details.raw { margin-top: 26px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+  details.raw > .raw-body { padding: 0 18px 18px; }
+  details.raw section.block:first-child { margin-top: 16px; }
   .sent.positive { color: var(--pos); }
   .sent.negative { color: var(--neg); }
   .sent.neutral, .sent.mixed { color: var(--text-faint); }
@@ -627,6 +652,7 @@ const state = {
   gscKind: 'page', gscPeriod: 'latest', aiWeek: null,
   rq: { search: '', topic: '', platform: '' },
   rc: { search: '', sentiment: '', about: '', platform: '' },
+  cq: { intent: '', theme: '', all: false }, rawOpen: false,
 };
 let renderSeq = 0;
 let shown = { slug: null, tab: null };   // what #content currently displays
@@ -649,6 +675,7 @@ const L = {
     () => api(`/api/ai-visibility/quality?client=${q(state.slug)}${state.aiWeek ? '&week=' + state.aiWeek : ''}`)),
   gsc: () => cached('gsc' + (state.internal ? '-i' : ''), () => api(`/api/gsc?client=${q(state.slug)}&internal=${state.internal}`)),
   ga4: () => cached('ga4', () => api(`/api/ga4?client=${q(state.slug)}`)),
+  rCQ: () => cached('r-cq', () => api(`/api/research/client-questions?client=${q(state.slug)}&limit=50`)),
   rOv: () => cached('r-ov', () => api(`/api/research/overview?client=${q(state.slug)}`)),
   rTopics: () => cached('r-topics', () => api(`/api/research/topics?client=${q(state.slug)}&limit=12`)),
   rSources: () => cached('r-sources', () => api(`/api/research/sources?client=${q(state.slug)}&limit=10`)),
@@ -656,7 +683,7 @@ const L = {
 };
 const TAB_DATA = {
   overview: ['overview', 'summary'], ai: ['summary', 'queries', 'mentions', 'topsources', 'quality'],
-  search: ['gsc'], traffic: ['ga4'], research: ['rOv', 'rTopics', 'rSources'], shopify: ['shopify'],
+  search: ['gsc'], traffic: ['ga4'], research: ['rCQ', 'rOv', 'rTopics', 'rSources'], shopify: ['shopify'],
 };
 // After a tab renders, quietly load the other tabs' data one tab at a time
 // (most likely next first), so switching tabs is usually instant. Stops as
@@ -693,6 +720,7 @@ function setClient(slug) {
   state.slug = slug; state.gscPeriod = 'latest';
   state.rq = { search: '', topic: '', platform: '' };
   state.rc = { search: '', sentiment: '', about: '', platform: '' };
+  state.cq = { intent: '', theme: '', all: false };
   writeHash(); renderFreshness(); render();
 }
 
@@ -1203,7 +1231,7 @@ function miniPosNeg(pos, neg, total) {
 }
 
 async function researchTab() {
-  const [ov, topics, sources] = await Promise.all([L.rOv(), L.rTopics(), L.rSources()]);
+  const [cq, ov, topics, sources] = await Promise.all([L.rCQ().catch(() => null), L.rOv(), L.rTopics(), L.rSources()]);
   if (ov.note || ov.error) return empty(escapeHtml(ov.note || ov.error));
   const srcCount = (ov.sources_by_platform || []).reduce((s, p) => s + p.sources, 0);
   const plat = (ov.sources_by_platform || []).map(p => `${p.platform === 'youtube' ? 'YouTube' : 'Reddit'} ${fmtFull(p.sources)}`).join(' · ');
@@ -1234,11 +1262,14 @@ async function researchTab() {
 
   return `<div class="tiles">${tiles}</div>
     ${cov.warning ? `<div class="warn">${escapeHtml(cov.warning)}. Run <code>analyze_comments.py --client ${escapeHtml(state.slug)}</code> to cover the rest.</div>` : ''}
+    ${clientQuestionsBlock(cq)}
     <section class="block"><div class="grid-2">
       <div class="card">${cardHead('Sentiment', 'analyzed comments')}${sTotal ? sentimentBar(ov.sentiment, sTotal) : '<p class="list-empty">No analyzed comments yet.</p>'}
         <p class="note">Sentiment toward whichever brand or product the comment discusses.</p></div>
       <div class="card">${cardHead('Most-discussed brands', 'mentions · positive / negative · click a brand to read its comments')}${brands || '<p class="list-empty">No brands named yet.</p>'}</div>
     </div></section>
+    <details class="fold raw" id="r-raw" ${state.rawOpen ? 'open' : ''}><summary><span class="s-name">Explore raw data</span>
+      <span class="section-meta">topics · all ${fmtFull(ov.questions_extracted)} extracted questions · comments · threads</span></summary><div class="raw-body">
     <section class="block">
       <div class="block-head"><h2>Topics</h2><span class="hint">click a topic to see its questions</span></div>
       <div class="card">${topicRows || '<p class="list-empty">No topics yet.</p>'}</div>
@@ -1265,10 +1296,63 @@ async function researchTab() {
     <section class="block">
       <div class="block-head"><h2>Most-discussed threads & videos</h2><span class="hint">by comments collected</span></div>
       <div class="inner" style="overflow-x:auto"><table><thead><tr><th>Platform</th><th>Thread / video</th><th class="num">Comments</th><th>Published</th></tr></thead><tbody>${srcRows}</tbody></table></div>
-    </section>`;
+    </section></div></details>`;
+}
+
+// Top customer questions: the curated list from client_questions.py
+// (v_client_questions). Filtered client-side - it is at most ~50 rows.
+const INTENT_LABEL = { buying: 'Buying', comparison: 'Comparison', problem: 'Problem', how_to: 'How-to', product_info: 'Product info', other: 'Other' };
+function clientQuestionsBlock(cq) {
+  const head = `<div class="block-head"><h2>Top customer questions</h2><span class="hint">grouped from every question asked, ranked by how many different people ask</span></div>`;
+  if (!cq || cq.error || !(cq.questions || []).length) {
+    return `<section class="block">${head}<div class="card"><p class="list-empty">No curated question list yet for this client${cq && cq.note ? ' — run <code>client_questions.py --client ' + escapeHtml(state.slug) + '</code>' : ''}.</p></div></section>`;
+  }
+  const qs = cq.questions;
+  const intents = Object.keys(INTENT_LABEL).filter(i => qs.some(x => x.intent === i));
+  const themes = [...new Set(qs.map(x => x.theme).filter(Boolean))].sort();
+  const btn = (v, label, n) => `<button class="card-btn" data-cq-intent="${v}" aria-pressed="${state.cq.intent === v}">${label} <span class="muted">${n}</span></button>`;
+  return `<section class="block" id="r-cq-block">${head}<div class="card">
+    <div class="cq-filters">${btn('', 'All', qs.length)}${intents.map(i => btn(i, INTENT_LABEL[i], qs.filter(x => x.intent === i).length)).join('')}
+      <select id="cq-theme" aria-label="Theme"><option value="">All themes</option>${themes.map(t => `<option value="${escapeHtml(t)}" ${state.cq.theme === t ? 'selected' : ''}>${escapeHtml(t)}</option>`).join('')}</select></div>
+    <ul class="cq-list" id="cq-list">${cqItems(qs)}</ul>
+    <div id="cq-more">${cqMore(qs)}</div>
+    <p class="note">Built ${cq.built_at ? String(cq.built_at).slice(0, 10) : '—'} from the Reddit / YouTube research. Near-identical questions are merged, off-topic and thread-only questions removed. “People” counts different commenters asking it.</p>
+  </div></section>`;
+}
+const CQ_FIRST = 15;
+const cqFilter = qs => qs.filter(x => (!state.cq.intent || x.intent === state.cq.intent) && (!state.cq.theme || x.theme === state.cq.theme));
+const cqCollapsed = shown => !state.cq.all && shown.length > CQ_FIRST;
+function cqMore(qs) {
+  const n = cqFilter(qs).length;
+  if (n <= CQ_FIRST) return '';
+  return `<button class="card-btn" style="margin-top:8px" data-cq-all>${state.cq.all ? 'Show top ' + CQ_FIRST : 'Show all ' + n}</button>`;
+}
+function cqItems(qs) {
+  const shown = qs.filter(x => (!state.cq.intent || x.intent === state.cq.intent) && (!state.cq.theme || x.theme === state.cq.theme));
+  if (!shown.length) return '<li class="list-empty">No questions match these filters.</li>';
+  if (cqCollapsed(shown)) shown.length = CQ_FIRST;
+  const plat = ps => (ps || []).map(p => p === 'youtube' ? 'YouTube' : 'Reddit').join(' + ');
+  return shown.map(x => `<li>
+    <div class="cq-top"><span class="cq-rank">${x.rank}</span><span class="cq-q">${escapeHtml(x.question)}</span>
+      <span class="cq-n" title="${fmtFull(x.mentions)} comments · ▲${fmtFull(x.total_score)} upvotes">${fmtFull(x.askers)} ${x.askers === 1 ? 'person' : 'people'}</span></div>
+    <div class="cq-meta"><span class="intent">${INTENT_LABEL[x.intent] || escapeHtml(x.intent || '')}</span>${x.theme ? ' · ' + escapeHtml(x.theme) : ''}${(x.competitors || []).length ? ' · mentions ' + x.competitors.map(escapeHtml).join(', ') : ''} · ${plat(x.platforms)} · ▲${fmtFull(x.total_score)}</div>
+    ${(x.examples || []).length ? `<details class="cq-ex"><summary>What people said (${x.examples.length})</summary><ul>${x.examples.map(e => `<li>“${escapeHtml((e.text || '').trim())}${(e.text || '').length >= 400 ? '…' : ''}”
+      ${e.link ? `<a href="${escapeHtml(e.link)}" target="_blank" rel="noopener">${e.platform === 'youtube' ? 'YouTube' : 'Reddit'} · ▲${e.score ?? 0}</a>` : ''}</li>`).join('')}</ul></details>` : ''}
+  </li>`).join('');
+}
+function refreshCQ() {
+  const list = document.getElementById('cq-list'); if (!list) return;
+  document.querySelectorAll('[data-cq-intent]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.cqIntent === state.cq.intent)));
+  L.rCQ().then(d => {
+    list.innerHTML = cqItems(d.questions || []);
+    const more = document.getElementById('cq-more'); if (more) more.innerHTML = cqMore(d.questions || []);
+  });
 }
 // One listener for every brand / topic link in the Research tab.
 document.addEventListener('click', e => {
+  const ci = e.target.closest('[data-cq-intent]');
+  if (ci) { state.cq.intent = ci.dataset.cqIntent; refreshCQ(); return; }
+  if (e.target.closest('[data-cq-all]')) { state.cq.all = !state.cq.all; refreshCQ(); return; }
   const b = e.target.closest('[data-about]');
   if (b) { filterAbout(b.dataset.about); return; }
   const t = e.target.closest('[data-topic]');
@@ -1285,8 +1369,11 @@ afterRender.research = () => {
   rcAbout.addEventListener('input', debounce(() => { state.rc.about = rcAbout.value.trim(); markActive(); loadComments(); }));
   document.getElementById('rc-sentiment').addEventListener('change', e => { state.rc.sentiment = e.target.value; loadComments(); });
   document.getElementById('rc-platform').addEventListener('change', e => { state.rc.platform = e.target.value; loadComments(); });
+  document.getElementById('cq-theme')?.addEventListener('change', e => { state.cq.theme = e.target.value; refreshCQ(); });
+  document.getElementById('r-raw')?.addEventListener('toggle', e => { state.rawOpen = e.target.open; });
   markActive(); loadQuestions(); loadComments();
 };
+function openRaw() { const r = document.getElementById('r-raw'); if (r && !r.open) { r.open = true; state.rawOpen = true; } }
 // Mark the brand / topic that the list below is currently filtered by.
 function markActive() {
   document.querySelectorAll('[data-topic]').forEach(el => el.classList.toggle('active', el.dataset.topic === state.rq.topic));
@@ -1295,6 +1382,7 @@ function markActive() {
 function filterTopic(t) {
   state.rq.topic = state.rq.topic === t ? '' : t;   // clicking the active topic clears it
   markActive(); loadQuestions();
+  if (state.rq.topic) openRaw();
   if (state.rq.topic) document.getElementById('r-questions-block')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 function clearTopic() { state.rq.topic = ''; markActive(); loadQuestions(); }
@@ -1302,6 +1390,7 @@ function filterAbout(b) {
   state.rc.about = state.rc.about.toLowerCase() === b.toLowerCase() ? '' : b;
   const el = document.getElementById('rc-about'); if (el) el.value = state.rc.about;
   markActive(); loadComments();
+  if (state.rc.about) openRaw();
   if (state.rc.about) document.getElementById('r-comments-block')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 function sourceMeta(x) {

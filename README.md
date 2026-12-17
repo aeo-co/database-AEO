@@ -205,7 +205,7 @@ opened.
 | AI visibility | Platform summary, **data quality** for a chosen week (checks received per platform vs expected, missing / refused / flagged rows, which other clients are incomplete), competitors mentioned alongside, most-cited sources, every query with its full response |
 | Search | Monthly / weekly GSC: clicks, impressions, CTR, position with change; clicks, branded vs non-branded, AI Overview impressions and position trends; a breakdown table (top pages, queries, countries, devices, search appearance, AI-Overview pages) for any period. Concern queries only behind the "internal only" toggle |
 | Traffic | Monthly / weekly GA4: sessions, engaged, key events, revenue ("Not reported" where the source withholds it), AI-assistant sessions; trends; AI sessions by source (top 3 + Other); all periods. Invalid periods are listed in a note and not plotted |
-| Research | Reddit / YouTube: sentiment split, most-discussed brands, topics (click one to filter questions), searchable questions, filterable comments, most-discussed threads |
+| Research | Reddit / YouTube: **Top customer questions** (the curated list from `client_questions.py`, filter by intent / theme, example comments with links), sentiment split, most-discussed brands; raw data (topics, every extracted question, comments, threads) in a collapsed "Explore raw data" section |
 | Shopify | Raw Shopify sections only, until the new upload framework |
 
 Charts follow one set of rules: one y-axis per chart, a legend for two
@@ -224,7 +224,8 @@ Read endpoints (all take `?client=<slug>`):
 `/api/ga4`, `/api/gsc`, `/api/gsc-breakdown` (`kind`, `period`,
 `period_kind`, `internal`), `/api/research/overview`,
 `/api/research/questions`, `/api/research/topics`,
-`/api/research/comments`, `/api/research/sources` - these call the same
+`/api/research/comments`, `/api/research/sources`,
+`/api/research/client-questions` (`intent`, `theme`) - these call the same
 functions as the MCP tools, so the dashboard and Echo always agree.
 `/api/ai-visibility/quality` (`client`, optional `week`) feeds the data
 quality view: one client's completeness, missing checks, flagged and
@@ -267,7 +268,11 @@ impressions) and `get_gsc_breakdown(client, kind, period, period_kind)`
 devices, search appearance, AI-Overview pages). Concern queries only
 with `include_internal=True`.
 
-**Audience research (Reddit / YouTube):** `get_research_overview`
+**Audience research (Reddit / YouTube):** `get_client_questions` (the
+curated client-ready list from `client_questions.py`: top ~50 questions
+ranked by people asking, with intent, theme, competitors and 3 example
+comments with links; filter by intent / theme - use this for client
+deliverables), `get_research_overview`
 (sources, subreddits, sentiment, most-discussed brands, top topics,
 analysis coverage), `get_research_questions` (real audience questions;
 filter by keyword / topic / platform), `get_research_topics` (topics with
