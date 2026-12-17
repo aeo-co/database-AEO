@@ -313,6 +313,33 @@ CREATE INDEX IF NOT EXISTS idx_comment_analysis_questions ON research_comment_an
 -- is the current list (v_client_questions). member_comment_ids /
 -- example_comment_ids point at research_comments (soft refs, no FK - a
 -- comment deleted later just drops out of the examples).
+-- Reddit / YouTube URLs that AI answers cite (ai_visibility_checks.urls)
+-- but that are not in research_sources yet. research_pipeline.py fills it
+-- (discover), sends pending rows to the n8n comment downloader (send) and
+-- marks them done once their comments land (reconcile). One row per client
+-- + thread/video, so each URL is sent once and failures are not retried
+-- forever (status 'failed' after MAX_ATTEMPTS).
+CREATE TABLE IF NOT EXISTS research_url_queue (
+    id SERIAL PRIMARY KEY,
+    client_id INT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    platform TEXT NOT NULL CHECK (platform IN ('reddit', 'youtube')),
+    external_id TEXT NOT NULL,          -- Reddit post id / YouTube video id
+    url TEXT NOT NULL,                  -- cleaned URL sent to n8n
+    first_cited DATE,
+    last_cited DATE,
+    times_cited INT NOT NULL DEFAULT 1, -- AI-visibility checks citing it
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'sent', 'done', 'failed', 'skipped')),
+    attempts INT NOT NULL DEFAULT 0,
+    sent_at TIMESTAMPTZ,
+    done_at TIMESTAMPTZ,
+    comments INT,                       -- comments stored for it, set when done
+    last_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (client_id, platform, external_id)
+);
+CREATE INDEX IF NOT EXISTS idx_research_url_queue_status ON research_url_queue (status, client_id);
+
 CREATE TABLE IF NOT EXISTS client_questions (
     id SERIAL PRIMARY KEY,
     client_id INT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
