@@ -21,8 +21,11 @@ Steps:
      gpt-4.1): drop thread-dependent, off-topic, vague and non-questions,
      write one clean client-facing question per group, tag theme, intent
      and competitors named.
-  5. Merge groups whose clean questions came out the same, re-rank, and
-     store the top --top as one run in client_questions (run_at). Older
+  5. Merge groups whose clean questions came out the same, re-rank.
+  6. Final review (one LLM call): rewrite questions that still point at an
+     unseen item ("this supplement"), drop unfixable ones, fold in
+     duplicates the embedding merge missed. Store the top --top as one run
+     in client_questions (run_at). Older
      runs stay; the latest run is the current list (v_client_questions).
 
 Cost: the embedding is local; the LLM sees ~150 groups per client - well
@@ -33,6 +36,7 @@ import argparse
 import csv
 import json
 import math
+import re
 import os
 from datetime import datetime, timezone
 
@@ -93,7 +97,7 @@ keep = true only if the group, read as a whole, is a genuine question that
 When unsure, keep = false.
 
 If keep = true:
-- question: ONE short question (at most ~15 words) in plain customer language - the thing most of the group is asking, the way a customer would type it into Google or ChatGPT. No "and"-joined double questions; pick the main one. It must stand alone: name the product type, and keep a competitor or product name if the group is about it. A request to a reviewer or creator ("can you review the X case?", "please test Y") becomes the customer question behind it ("Is the X case any good?"). Do not mention {client} unless the askers did. Do not invent details the group does not contain.
+- question: ONE short question (at most ~15 words) in plain customer language - the thing most of the group is asking, the way a customer would type it into Google or ChatGPT. No "and"-joined double questions; pick the main one. It must stand alone: name the product type, and keep a competitor or product name if the group is about it. A request to a reviewer or creator ("can you review the X case?", "please test Y") becomes the customer question behind it ("Is the X case any good?"). Never point at an unseen item: no "the ring", "this case", "these boots", "it", "that one" - write the general product type ("a silicone ring", "a rugged phone case") or the named product. If you cannot say what the item is, keep = false (thread_dependent). Do not mention {client} unless the askers did. Do not invent details the group does not contain.
 - theme: a 1-3 word lowercase product/topic area (e.g. "leather belts", "silicone rings", "phone cases").
 - intent: buying (which to buy / is it worth it), comparison (X vs Y), problem (something went wrong / durability / fit issue), how_to (usage, care, sizing), product_info (what is it / made of / compatible with), other.
 - competitors: other brands the group asks about, as the brand name in its usual spelling (e.g. "OtterBox", not "Otterbox" or "OtterBox Defender"); [] if none. Never include {client}, retailers, or people.
@@ -110,10 +114,11 @@ def load_questions(cur, client_id):
     cur.execute(
         """
         SELECT a.comment_id, a.question_text AS q, coalesce(rc.score, 0) AS score,
-               coalesce(rc.reply_count, 0) AS replies, rc.author, rc.platform
+               coalesce(rc.reply_count, 0) AS replies, rc.author, rc.platform, rc.body
         FROM research_comment_analysis a
         JOIN research_comments rc ON rc.id = a.comment_id
         WHERE a.client_id = %s AND a.is_question AND a.question_text IS NOT NULL
+        ORDER BY a.comment_id
         """,
         (client_id,),
     )
@@ -200,6 +205,7 @@ def curate(groups, rows, client_name, about):
         resp = client.chat.completions.create(
             model=CURATE_MODEL,
             temperature=0,
+            seed=42,
             messages=[{"role": "system", "content": system},
                       {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
             response_format={"type": "json_schema", "json_schema": {
@@ -244,6 +250,143 @@ def merge_kept(kept, rows, model):
     return merged
 
 
+REVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "results": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "action": {"type": "string", "enum": ["keep", "rewrite", "drop", "duplicate"]},
+                    "question": {"type": ["string", "null"]},
+                    "duplicate_of": {"type": ["integer", "null"]},
+                },
+                "required": ["id", "action", "question", "duplicate_of"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["results"],
+    "additionalProperties": False,
+}
+
+REVIEW_PROMPT = """You are doing the final review of a list of customer questions for {client} before it is shown to the brand. The list is ranked; lower id = stronger. Each item has its question and a few of the real comments behind it.
+
+A question containing "this", "these", "that" or "those" in front of a product word (this supplement, these exercises, that tent) is NEVER keep: rewrite it with the real product type or name from the comments, or drop it if the comments do not say what it is.
+
+For each item choose one action:
+- keep: the question is fine as written.
+- rewrite: the question points at something the reader cannot see ("this supplement", "this product", "these exercises", "the ring", "that tent", "you" meaning a creator) or is two questions joined with "and"/"or". Give the fixed question in `question`: name the general product type or the named product the comments are about, keep one main question, at most ~15 words, plain customer language. Do not invent details the comments do not contain.
+- drop: it cannot be fixed - the comments never say what the item is, or it is not a real customer question.
+- duplicate: it asks essentially the same thing as a STRONGER item (lower id) - someone answering that one would answer this one. Set duplicate_of to that item's id. Related but different questions (e.g. "how often should I do X?" vs "does X work?") are not duplicates.
+question is only set for rewrite; duplicate_of only for duplicate; otherwise null. Return exactly one result per id."""
+
+
+POINTER_RE = re.compile(r"\b(this|these|those)\s+(?!is\b|are\b|was\b|will\b|can\b|does\b|do\b)[a-z]+", re.I)
+
+
+def review(final, rows, client_name):
+    """Last pass over the finished list: fix questions that still point at
+    an unseen item, drop the unfixable ones, fold in duplicates the
+    embedding merge missed. One call per client."""
+    payload = [{"id": k, "question": g["llm"]["question"],
+                "comments": [(rows[i]["body"] or rows[i]["q"])[:300] for i in g["examples"]]}
+               for k, g in enumerate(final)]
+    resp = _openai().chat.completions.create(
+        model=CURATE_MODEL,
+        temperature=0,
+        seed=42,
+        messages=[{"role": "system", "content": REVIEW_PROMPT.format(client=client_name)},
+                  {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+        response_format={"type": "json_schema", "json_schema": {
+            "name": "reviewed_questions", "schema": REVIEW_SCHEMA, "strict": True}},
+    )
+    usage = (resp.usage.prompt_tokens, resp.usage.completion_tokens) if resp.usage else (0, 0)
+    by_id = {r["id"]: r for r in json.loads(resp.choices[0].message.content)["results"]}
+
+    def target(k, depth=0):          # follow duplicate chains to the surviving item
+        r = by_id.get(k)
+        if r and r["action"] == "duplicate" and r["duplicate_of"] is not None \
+                and 0 <= r["duplicate_of"] < k and depth < 10:
+            return target(r["duplicate_of"], depth + 1)
+        return k
+
+    counts, extra = {}, {}
+    for k, g in enumerate(final):
+        r = by_id.get(k) or {"action": "keep"}
+        action = r["action"]
+        if action == "duplicate":
+            t = target(k)
+            if t == k:                   # bad pointer: keep it rather than lose it
+                action = "keep"
+            elif by_id.get(t, {}).get("action") == "drop":
+                action = "drop"
+            else:
+                extra.setdefault(t, []).append(g)
+        if action == "rewrite" and not r.get("question"):
+            action = "keep"
+        counts[action] = counts.get(action, 0) + 1
+        g["review"] = action
+        if action == "rewrite":
+            g["llm"] = dict(g["llm"], question=r["question"].strip())
+
+    out = []
+    for k, g in enumerate(final):
+        if g["review"] not in ("drop", "duplicate") and POINTER_RE.search(g["llm"]["question"]):
+            g["review"] = "drop"               # still points at an unseen item: not client-ready
+            counts["pointer_dropped"] = counts.get("pointer_dropped", 0) + 1
+        if g["review"] in ("drop", "duplicate"):
+            continue
+        if k in extra:
+            members, comps = list(g["members"]), list(g["llm"]["competitors"])
+            for d in extra[k]:
+                members += d["members"]
+                comps += d["llm"]["competitors"]
+            new = _group_stats(rows, sorted(set(members)))
+            seen = {}
+            for c in comps:
+                seen.setdefault(c.strip().lower(), c.strip())
+            new["llm"] = dict(g["llm"], competitors=list(seen.values()))
+            g = new
+        out.append(g)
+    out.sort(key=lambda g: -g["rank_score"])
+    return out, counts, usage
+
+
+def pick_examples(group, rows, model, n=3):
+    """The member comments that ask the final question most directly, so the
+    example links show the question being asked: comment text (not the
+    extracted question - older v1 rows include statements marked as
+    questions) closest to the final question by embedding, a real '?' and
+    upvotes as small bonuses."""
+    from sentence_transformers import util
+
+    members = group["members"]
+    q = model.encode([group["llm"]["question"]], convert_to_tensor=True,
+                     normalize_embeddings=True, show_progress_bar=False)
+    bodies = model.encode([(rows[i]["body"] or rows[i]["q"])[:600] for i in members],
+                          batch_size=64, convert_to_tensor=True,
+                          normalize_embeddings=True, show_progress_bar=False)
+    sims = util.cos_sim(q, bodies)[0].tolist()
+
+    def key(t):
+        i, sim = t
+        return -(sim + 0.1 * ("?" in (rows[i]["body"] or "")) + 0.02 * math.log1p(max(rows[i]["score"], 0)))
+
+    out, seen = [], set()
+    for i, _ in sorted(zip(members, sims), key=key):
+        k = (rows[i]["body"] or "").strip().lower()
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(i)
+        if len(out) == n:
+            break
+    return out
+
+
 def build(client_slug, top=50, candidates=150, threshold=GROUP_THRESHOLD, dry_run=False):
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute("SELECT id, name FROM clients WHERE slug = %s", (client_slug,))
@@ -262,7 +405,14 @@ def build(client_slug, top=50, candidates=150, threshold=GROUP_THRESHOLD, dry_ru
     tokens_in, tokens_out = curate(pool, rows, client["name"], about)
 
     kept = [g for g in pool if g.get("llm") and g["llm"]["keep"] and g["llm"]["question"]]
-    final = merge_kept(kept, rows, model)[:top]
+    # review a few extra so the list stays full after drops / duplicates
+    final = merge_kept(kept, rows, model)[:top + 15]
+    for g in final:
+        g["examples"] = pick_examples(g, rows, model)
+    print(f"reviewing the final {len(final)} questions", flush=True)
+    final, review_counts, (r_in, r_out) = review(final, rows, client["name"])
+    tokens_in, tokens_out = tokens_in + r_in, tokens_out + r_out
+    final = final[:top]
     rejected = {}
     for g in pool:
         reason = (g.get("llm") or {}).get("reject_reason") or ("skipped" if not g.get("llm") else None)
@@ -273,7 +423,9 @@ def build(client_slug, top=50, candidates=150, threshold=GROUP_THRESHOLD, dry_ru
     items = []
     for rank, g in enumerate(final, 1):
         member_ids = [rows[i]["comment_id"] for i in g["members"]]
-        examples = [rows[i]["comment_id"] for i in sorted(g["members"], key=lambda i: -rows[i]["score"])[:3]]
+        if "examples" not in g:          # merged in review: pick for the combined group
+            g["examples"] = pick_examples(g, rows, model)
+        examples = [rows[i]["comment_id"] for i in g["examples"]]
         items.append({
             "rank": rank, "question": g["llm"]["question"], "theme": g["llm"]["theme"],
             "intent": g["llm"]["intent"], "competitors": g["llm"]["competitors"],
@@ -302,7 +454,7 @@ def build(client_slug, top=50, candidates=150, threshold=GROUP_THRESHOLD, dry_ru
     return {
         "client": client["name"], "client_slug": client_slug, "run_at": run_at.isoformat(),
         "questions_in": len(rows), "groups": len(groups), "curated": len(pool),
-        "kept": len(kept), "after_merge": len(final), "rejected": rejected,
+        "kept": len(kept), "final": len(final), "rejected": rejected, "review": review_counts,
         "model": CURATE_MODEL, "tokens_in": tokens_in, "tokens_out": tokens_out,
         "saved": not dry_run, "items": items,
     }

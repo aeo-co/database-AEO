@@ -25,7 +25,7 @@ Both servers run on the DigitalOcean droplet from `/root/database-AEO`.
 | `ai_visibility_quality.py` | Rules for AI-visibility rows: what the n8n endpoint refuses, the `quality_flags` tags, the weekly completeness check. |
 | `client_context.py` | Shared embed + upsert helpers for brand-context docs. |
 | `analyze_comments.py`, `comment_insights.py` | LLM pass over research comments (`--workers N` for parallel batches; prints token usage), then topic clustering + content-gap finder. |
-| `client_questions.py` | Client-ready question list: groups a client's thousands of research questions into near-duplicates, ranks by how many people ask, has an LLM (gpt-4.1) drop junk and rewrite each group as one clean question. Run locally (embedding needs more RAM than the droplet has). |
+| `client_questions.py` | Client-ready question list: groups a client's thousands of research questions into near-duplicates, ranks by how many people ask, has an LLM (gpt-4.1) drop junk and rewrite each group as one clean question. Example comments are the ones whose text is closest to the final question (a real "?" preferred), so the links show people asking it. A final review call per client rewrites questions that still point at an unseen item ("this supplement"), drops the unfixable ones and folds in leftover duplicates. Run locally (embedding needs more RAM than the droplet has). |
 | `client_report.py` | Terminal lookup: AI visibility summary + Shopify report for one client. |
 | `clients_snapshot.json` | Snapshot of the current client list. |
 | `deploy/` | systemd unit for the dashboard + install notes. |
