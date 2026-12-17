@@ -148,7 +148,7 @@ def discover(cur, client_id=None):
     return added
 
 
-def send(cur, conn, client_id=None, limit=None, dry_run=False, delay=1.0):
+def send(cur, conn, client_id=None, limit=None, dry_run=False, delay=1.0, platform=None):
     """POST pending URLs to the n8n comment downloader, most-cited first."""
     cur.execute(
         """
@@ -156,10 +156,11 @@ def send(cur, conn, client_id=None, limit=None, dry_run=False, delay=1.0):
           FROM research_url_queue q JOIN clients c ON c.id = q.client_id
          WHERE q.status = 'pending' AND q.attempts < %(max)s
            AND (%(c)s::int IS NULL OR q.client_id = %(c)s)
+           AND (%(p)s::text IS NULL OR q.platform = %(p)s)
          ORDER BY q.times_cited DESC, q.last_cited DESC, q.id
          LIMIT %(l)s
         """,
-        {"max": MAX_ATTEMPTS, "c": client_id, "l": limit},
+        {"max": MAX_ATTEMPTS, "c": client_id, "l": limit, "p": platform},
     )
     todo = cur.fetchall()
     if dry_run:
@@ -394,6 +395,7 @@ def main():
     ap.add_argument("step", choices=["collect", "discover", "send", "process", "status"])
     ap.add_argument("--client", help="only this client slug")
     ap.add_argument("--limit", type=int, help="send at most this many URLs")
+    ap.add_argument("--platform", choices=["reddit", "youtube"], help="send: only this platform")
     ap.add_argument("--dry-run", action="store_true", help="collect/send: show what would be sent")
     ap.add_argument("--delay", type=float, default=1.0, help="seconds between n8n posts (default 1)")
     ap.add_argument("--workers", type=int, default=4, help="parallel analysis batches (default 4)")
@@ -415,7 +417,8 @@ def main():
                     conn.commit()
             if args.step in ("collect", "send"):
                 reconcile(cur, cid)            # don't re-send what n8n already stored
-                send(cur, conn, cid, limit=args.limit, dry_run=args.dry_run, delay=args.delay)
+                send(cur, conn, cid, limit=args.limit, dry_run=args.dry_run, delay=args.delay,
+                     platform=args.platform)
             commit()
 
     _locked(run)
