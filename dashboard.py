@@ -545,6 +545,32 @@ def ingest_youtube_comment_row(row: YoutubeCommentRow):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+class QueueResult(BaseModel):
+    """n8n's report for one URL research_pipeline.py sent it."""
+    passphrase: str = ""
+    queue_id: int
+    comments_saved: Optional[int] = None
+    error: Optional[str] = None
+
+
+@app.post("/api/research/queue-result")
+def research_queue_result(body: QueueResult):
+    """
+    Called by the n8n comment downloader's last node once it has finished
+    a URL from research_pipeline.py: {queue_id, comments_saved, error}.
+    No error marks the URL done (even with 0 comments, so it isn't sent
+    again); an error puts it back in the queue, or marks it failed after
+    3 tries, keeping n8n's message in last_error.
+    """
+    if UPLOAD_PASSPHRASE and body.passphrase != UPLOAD_PASSPHRASE:
+        raise HTTPException(status_code=401, detail="Wrong passphrase.")
+    from research_pipeline import record_result
+    try:
+        return record_result(body.queue_id, body.comments_saved, body.error)
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
 @app.post("/api/upload")
 async def upload_files(files: list[UploadFile] = File(...), passphrase: str = Form("")):
     if UPLOAD_PASSPHRASE and passphrase != UPLOAD_PASSPHRASE:

@@ -233,6 +233,10 @@ functions as the MCP tools, so the dashboard and Echo always agree.
 quality view: one client's completeness, missing checks, flagged and
 refused rows for a week (default: the latest week with checks), plus a
 status line for every other client.
+`POST /api/research/queue-result` (`queue_id`, `comments_saved`, `error`,
+passphrase) is the n8n comment downloader's callback for a URL
+`research_pipeline.py` sent it: marks it done (even with 0 comments) or
+re-queues it with n8n's error.
 Feed endpoints for the live-data banner: `/api/recent-uploads`,
 `/api/latest-ingest`. Write endpoints: `POST /api/upload` plus the three
 n8n endpoints above.

@@ -35,6 +35,13 @@ Payload sent to n8n, one POST per URL:
      "platform": "reddit" | "youtube", "url": "...", "external_id": "..."}
 Set the n8n Webhook node to "Respond: Immediately" - the fetch can take a
 while and this script does not wait for it.
+When n8n has finished a URL, its last node reports back:
+    POST /api/research/queue-result
+    {"passphrase": "...", "queue_id": 12, "comments_saved": 37, "error": null}
+That marks it done at once - including videos/threads with 0 comments,
+which leave nothing in research_sources and would otherwise be re-sent -
+or, with an error, re-queues it (failed after MAX_ATTEMPTS). Without the
+callback, reconcile's SENT_TIMEOUT_H check is the fallback.
 
 Only one run at a time: a Postgres advisory lock makes an overlapping run
 exit straight away.
@@ -228,6 +235,40 @@ def reconcile(cur, client_id=None):
     )
     log(f"reconcile: {done} URL(s) now in research, {cur.rowcount} timed out (retry or failed)")
     return done
+
+
+def record_result(queue_id, comments_saved=None, error=None):
+    """n8n's callback when it has finished one URL (POST
+    /api/research/queue-result). Success marks it done straight away - even
+    with 0 comments, which would otherwise look like a failure and be
+    re-sent; an error re-queues it, or fails it after MAX_ATTEMPTS."""
+    error = (error or "").strip() or None
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT q.id, q.platform, q.external_id, q.attempts, q.status, c.slug
+                 FROM research_url_queue q JOIN clients c ON c.id = q.client_id
+                WHERE q.id = %s FOR UPDATE""", (queue_id,))
+        q = cur.fetchone()
+        if not q:
+            raise LookupError(f"no queued URL with queue_id {queue_id}")
+        if error:
+            status = "failed" if q["attempts"] >= MAX_ATTEMPTS else "pending"
+            cur.execute(
+                "UPDATE research_url_queue SET status = %s, last_error = %s WHERE id = %s",
+                (status, ("n8n: " + error)[:500], queue_id))
+        else:
+            cur.execute(
+                """SELECT count(rc.id) AS n FROM research_sources rs
+                     LEFT JOIN research_comments rc ON rc.source_id = rs.id
+                    WHERE rs.platform = %s AND rs.external_id = %s""",
+                (q["platform"], q["external_id"]))
+            stored = cur.fetchone()["n"]
+            status = "done"
+            cur.execute(
+                """UPDATE research_url_queue SET status = 'done', done_at = now(),
+                          last_error = NULL, comments = %s WHERE id = %s""",
+                (max(stored, int(comments_saved or 0)), queue_id))
+    return {"queue_id": queue_id, "client": q["slug"], "status": status}
 
 
 def clients_to_analyze(cur, client_id=None):
