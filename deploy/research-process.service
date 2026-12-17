@@ -1,0 +1,12 @@
+[Unit]
+Description=Research pipeline: analyze new comments and rebuild client question lists
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/database-AEO
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/root/database-AEO/venv/bin/python research_pipeline.py process
+User=root
+TimeoutStartSec=6h

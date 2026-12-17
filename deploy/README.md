@@ -3,3 +3,11 @@
   cp aeo-dashboard.service /etc/systemd/system/ && systemctl daemon-reload &&
   systemctl enable --now aeo-dashboard
 - The MCP server (:8765) runs via aeo-mcp.service (already on the droplet).
+- Research pipeline (weekly): research-collect.timer (Mon 02:00, find newly
+  cited Reddit/YouTube URLs and POST them to the n8n comment downloader) and
+  research-process.timer (Mon 08:00, analyze new comments and rebuild the
+  client question lists). Needs N8N_RESEARCH_WEBHOOK in .env. Install:
+  cp research-*.service research-*.timer /etc/systemd/system/ &&
+  systemctl daemon-reload &&
+  systemctl enable --now research-collect.timer research-process.timer
+  Check: systemctl list-timers 'research-*'; logs: journalctl -u research-collect -u research-process

@@ -1,0 +1,12 @@
+[Unit]
+Description=Research pipeline: find newly cited Reddit/YouTube URLs and send them to n8n
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/database-AEO
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/root/database-AEO/venv/bin/python research_pipeline.py collect
+User=root
+TimeoutStartSec=6h

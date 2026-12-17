@@ -26,6 +26,7 @@ Both servers run on the DigitalOcean droplet from `/root/database-AEO`.
 | `client_context.py` | Shared embed + upsert helpers for brand-context docs. |
 | `analyze_comments.py`, `comment_insights.py` | LLM pass over research comments (`--workers N` for parallel batches; prints token usage), then topic clustering + content-gap finder. |
 | `client_questions.py` | Client-ready question list: groups a client's thousands of research questions into near-duplicates, ranks by how many people ask, has an LLM (gpt-4.1) drop junk and rewrite each group as one clean question. Example comments are the ones whose text is closest to the final question (a real "?" preferred), so the links show people asking it. A final review call per client rewrites questions that still point at an unseen item ("this supplement"), drops the unfixable ones and folds in leftover duplicates. Run locally (embedding needs more RAM than the droplet has). |
+| `research_pipeline.py` | Weekly research refresh: queues Reddit/YouTube URLs that AI answers cite (`ai_visibility_checks.urls`) but research doesn't have yet, POSTs them to the n8n comment downloader (`N8N_RESEARCH_WEBHOOK`), then analyzes the new comments and rebuilds the client question lists. Steps `collect`, `process`, `status`; runs from `deploy/research-*.timer`. |
 | `client_report.py` | Terminal lookup: AI visibility summary + Shopify report for one client. |
 | `clients_snapshot.json` | Snapshot of the current client list. |
 | `deploy/` | systemd unit for the dashboard + install notes. |
@@ -72,6 +73,7 @@ code is in git history before that date.
 | `gsc_breakdowns` | One row per item of a GSC breakdown per period: `kind` = page, query_branded, query_nonbranded, country, device, search_appearance, ai_features_page / _country / _device, query_concern. `internal_only` = true for query_concern | `ingest_gsc_weekly.py` |
 | `research_sources` / `research_comments` | YouTube videos / Reddit threads and their comments | `ingest_reddit_csv.py`, `ingest_youtube_csv.py`, upload box, n8n |
 | `research_comment_analysis` | LLM-extracted questions, sentiment, topic tags per comment. `prompt_version`: `v1` = original prompt (every row before 2026-12-11, loose question detection - counts rhetorical, thread-dependent and statement-turned-question comments), `v2` = stricter questions. Old rows are kept as v1 on purpose; filter on `prompt_version` when comparing question counts | `analyze_comments.py` |
+| `research_url_queue` | Cited Reddit/YouTube threads and videos waiting for comments: one row per client + thread/video, status pending → sent → done (or failed after 3 tries), times cited, comments stored | `research_pipeline.py` |
 | `client_questions` / `v_client_questions` (view) | Curated top questions per client (default 50): clean question, theme, intent, competitors, people asking, upvotes, example + member comment ids. One run per build (`run_at`); the view shows each client's latest run | `client_questions.py` |
 | `client_contexts` | Whole brand-context markdown docs + 384-dim embeddings | `ingest_client_context.py`, MCP `ingest_client_context` |
 | `ga4_daily_source` | Daily GA4 sessions / engagement / key events / revenue per session source (where AI-assistant traffic shows up) | `<client>-ga4-source-daily-*` file exports (loader not in this repo). File history only - the sync writes `ga4_by_source` |
@@ -233,6 +235,10 @@ functions as the MCP tools, so the dashboard and Echo always agree.
 quality view: one client's completeness, missing checks, flagged and
 refused rows for a week (default: the latest week with checks), plus a
 status line for every other client.
+`POST /api/research/queue-result` (`queue_id`, `comments_saved`, `error`,
+passphrase) is the n8n comment downloader's callback for a URL
+`research_pipeline.py` sent it: marks it done (even with 0 comments) or
+re-queues it with n8n's error.
 Feed endpoints for the live-data banner: `/api/recent-uploads`,
 `/api/latest-ingest`. Write endpoints: `POST /api/upload` plus the three
 n8n endpoints above.

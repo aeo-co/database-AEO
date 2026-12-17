@@ -9,7 +9,8 @@ questions (research_comment_analysis) into a short, client-ready list.
 Steps:
   1. Load every comment the analysis pass marked as a question (v1 and v2
      rows alike - old rows are not changed, step 4 re-judges them).
-  2. Embed the question texts (local all-MiniLM-L6-v2, free) and group
+  2. Embed the question texts (QUESTIONS_EMBED: 'openai' text-embedding-3-small
+     by default, or 'local' all-MiniLM-L6-v2) and group
      near-duplicates ("What leather belt should I buy?" / "Which brand of
      leather belt should I go for?") with sentence-transformers'
      community detection.
@@ -28,15 +29,18 @@ Steps:
      in client_questions (run_at). Older
      runs stay; the latest run is the current list (v_client_questions).
 
-Cost: the embedding is local; the LLM sees ~150 groups per client - well
-under $1 per client with gpt-4.1. Memory: embedding ~20k questions wants
-more than the 1GB droplet has; run it locally.
+Cost: OpenAI embeddings are ~$0.01 per client; the LLM sees ~150 groups
+per client - well under $1 per client with gpt-4.1. With the default
+openai embeddings it runs on the 1GB droplet (research_pipeline.py does);
+QUESTIONS_EMBED=local needs more RAM - run that one locally.
 """
 import argparse
 import csv
 import json
 import math
 import re
+
+import numpy as np
 import os
 from datetime import datetime, timezone
 
@@ -48,8 +52,17 @@ from db import get_conn
 load_dotenv()
 
 CURATE_MODEL = os.getenv("CURATE_MODEL", "gpt-4.1")
-GROUP_THRESHOLD = 0.75       # cosine similarity for "same question"
-MERGE_THRESHOLD = 0.85       # clean questions this close after the LLM pass are merged
+# Embeddings: 'openai' (text-embedding-3-small - cents, no torch, fits the
+# 1GB droplet) or 'local' (all-MiniLM-L6-v2 via sentence-transformers -
+# free, but wants more RAM than the droplet has). Cosine scales differ, so
+# each backend has its own thresholds.
+EMBED_BACKEND = os.getenv("QUESTIONS_EMBED", "openai")
+OPENAI_EMBED_MODEL = os.getenv("QUESTIONS_EMBED_MODEL", "text-embedding-3-small")
+THRESHOLDS = {               # (group: "same question", merge: same clean question after the LLM)
+    "openai": (0.70, 0.80),
+    "local": (0.75, 0.85),
+}
+GROUP_THRESHOLD, MERGE_THRESHOLD = THRESHOLDS[EMBED_BACKEND]
 SINGLETON_MIN_SCORE = 10     # a lone question needs this many upvotes to compete
 LLM_BATCH = 15
 MAX_MEMBERS_SHOWN = 8
@@ -165,14 +178,69 @@ def _group_stats(rows, idx):
     }
 
 
-def group_questions(rows, threshold):
-    from sentence_transformers import SentenceTransformer, util
+class Embedder:
+    """encode(texts) -> L2-normalised float32 matrix, so a dot product is the
+    cosine similarity. Repeated texts are embedded once."""
 
-    model = SentenceTransformer(os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2"))
-    emb = model.encode([r["q"] for r in rows], batch_size=128, convert_to_tensor=True,
-                       normalize_embeddings=True, show_progress_bar=False)
-    communities = util.community_detection(emb, threshold=threshold, min_community_size=2,
-                                           batch_size=1024)
+    def __init__(self, backend=EMBED_BACKEND):
+        self.backend = backend
+        self.cache = {}
+        self.tokens = 0
+        if backend == "local":
+            from sentence_transformers import SentenceTransformer
+            self.model = SentenceTransformer(os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2"))
+        elif backend == "openai":
+            self.client = _openai()
+        else:
+            raise ValueError("QUESTIONS_EMBED must be 'openai' or 'local'")
+
+    def _embed(self, texts):
+        if self.backend == "local":
+            return self.model.encode(texts, batch_size=128, normalize_embeddings=True,
+                                     show_progress_bar=False).astype(np.float32)
+        out = []
+        for start in range(0, len(texts), 500):
+            resp = self.client.embeddings.create(model=OPENAI_EMBED_MODEL,
+                                                 input=texts[start:start + 500])
+            self.tokens += resp.usage.total_tokens if resp.usage else 0
+            out += [d.embedding for d in sorted(resp.data, key=lambda d: d.index)]
+        m = np.asarray(out, dtype=np.float32)
+        return m / np.linalg.norm(m, axis=1, keepdims=True).clip(min=1e-12)
+
+    def encode(self, texts):
+        texts = [(t or " ").strip()[:2000] or " " for t in texts]
+        todo = list(dict.fromkeys(t for t in texts if t not in self.cache))
+        if todo:
+            for t, v in zip(todo, self._embed(todo)):
+                self.cache[t] = v
+        return np.stack([self.cache[t] for t in texts]) if texts else np.zeros((0, 1), np.float32)
+
+
+def community_detection(emb, threshold, min_size=2, batch=1024):
+    """numpy port of sentence-transformers' community_detection: each item's
+    neighbours at >= threshold form a candidate community; biggest first,
+    and an item joins only the first community it appears in."""
+    candidates = []
+    for start in range(0, len(emb), batch):
+        sims = emb[start:start + batch] @ emb.T
+        for row in sims:
+            idx = np.nonzero(row >= threshold)[0]
+            if len(idx) >= min_size:
+                candidates.append(idx[np.argsort(-row[idx], kind="stable")])
+    candidates.sort(key=len, reverse=True)
+    used, out = set(), []
+    for c in candidates:
+        fresh = [int(i) for i in c if int(i) not in used]
+        if len(fresh) >= min_size:
+            out.append(fresh)
+            used.update(fresh)
+    return out
+
+
+def group_questions(rows, threshold):
+    model = Embedder()
+    emb = model.encode([r["q"] for r in rows])
+    communities = community_detection(emb, threshold)
     grouped = {i for c in communities for i in c}
     groups = [_group_stats(rows, c) for c in communities]
     groups += [_group_stats(rows, [i]) for i in range(len(rows))
@@ -223,13 +291,10 @@ def curate(groups, rows, client_name, about):
 
 def merge_kept(kept, rows, model):
     """Two groups the LLM rewrote into the same question become one."""
-    from sentence_transformers import util
-
     if len(kept) < 2:
         return kept
-    emb = model.encode([g["llm"]["question"] for g in kept], convert_to_tensor=True,
-                       normalize_embeddings=True, show_progress_bar=False)
-    sims = util.cos_sim(emb, emb)
+    emb = model.encode([g["llm"]["question"] for g in kept])
+    sims = emb @ emb.T
     merged, absorbed = [], set()
     for i, g in enumerate(kept):        # kept is rank-sorted: the stronger group survives
         if i in absorbed:
@@ -361,15 +426,10 @@ def pick_examples(group, rows, model, n=3):
     extracted question - older v1 rows include statements marked as
     questions) closest to the final question by embedding, a real '?' and
     upvotes as small bonuses."""
-    from sentence_transformers import util
-
     members = group["members"]
-    q = model.encode([group["llm"]["question"]], convert_to_tensor=True,
-                     normalize_embeddings=True, show_progress_bar=False)
-    bodies = model.encode([(rows[i]["body"] or rows[i]["q"])[:600] for i in members],
-                          batch_size=64, convert_to_tensor=True,
-                          normalize_embeddings=True, show_progress_bar=False)
-    sims = util.cos_sim(q, bodies)[0].tolist()
+    q = model.encode([group["llm"]["question"]])
+    bodies = model.encode([(rows[i]["body"] or rows[i]["q"])[:600] for i in members])
+    sims = (bodies @ q[0]).tolist()
 
     def key(t):
         i, sim = t
@@ -456,6 +516,8 @@ def build(client_slug, top=50, candidates=150, threshold=GROUP_THRESHOLD, dry_ru
         "questions_in": len(rows), "groups": len(groups), "curated": len(pool),
         "kept": len(kept), "final": len(final), "rejected": rejected, "review": review_counts,
         "model": CURATE_MODEL, "tokens_in": tokens_in, "tokens_out": tokens_out,
+        "embed": f"{model.backend}:{OPENAI_EMBED_MODEL if model.backend == 'openai' else 'local'}",
+        "embed_tokens": model.tokens,
         "saved": not dry_run, "items": items,
     }
 
