@@ -148,19 +148,23 @@ def discover(cur, client_id=None):
     return added
 
 
-def send(cur, conn, client_id=None, limit=None, dry_run=False, delay=1.0, platform=None):
+def send(cur, conn, client_id=None, limit=None, dry_run=False, delay=1.0, platform=None,
+         queue_ids=None):
     """POST pending URLs to the n8n comment downloader, most-cited first."""
     cur.execute(
         """
         SELECT q.id, q.platform, q.external_id, q.url, q.attempts, c.slug, c.name
           FROM research_url_queue q JOIN clients c ON c.id = q.client_id
-         WHERE q.status = 'pending' AND q.attempts < %(max)s
+         WHERE (CASE WHEN %(ids)s::int[] IS NULL
+                     THEN q.status = 'pending' AND q.attempts < %(max)s
+                     ELSE q.id = ANY(%(ids)s::int[]) END)    -- explicit re-send: any status
            AND (%(c)s::int IS NULL OR q.client_id = %(c)s)
            AND (%(p)s::text IS NULL OR q.platform = %(p)s)
          ORDER BY q.times_cited DESC, q.last_cited DESC, q.id
          LIMIT %(l)s
         """,
-        {"max": MAX_ATTEMPTS, "c": client_id, "l": limit, "p": platform},
+        {"max": MAX_ATTEMPTS, "c": client_id, "l": limit, "p": platform,
+         "ids": list(queue_ids) if queue_ids else None},
     )
     todo = cur.fetchall()
     if dry_run:
@@ -405,6 +409,8 @@ def main():
     ap.add_argument("--client", help="only this client slug")
     ap.add_argument("--limit", type=int, help="send at most this many URLs")
     ap.add_argument("--platform", choices=["reddit", "youtube"], help="send: only this platform")
+    ap.add_argument("--queue-id", type=int, action="append", dest="queue_ids",
+                    help="send: re-send this queue row whatever its status (repeatable)")
     ap.add_argument("--dry-run", action="store_true", help="collect/send: show what would be sent")
     ap.add_argument("--delay", type=float, default=1.0, help="seconds between n8n posts (default 1)")
     ap.add_argument("--workers", type=int, default=4, help="parallel analysis batches (default 4)")
@@ -427,7 +433,7 @@ def main():
             if args.step in ("collect", "send"):
                 reconcile(cur, cid)            # don't re-send what n8n already stored
                 send(cur, conn, cid, limit=args.limit, dry_run=args.dry_run, delay=args.delay,
-                     platform=args.platform)
+                     platform=args.platform, queue_ids=args.queue_ids)
             commit()
 
     _locked(run)
