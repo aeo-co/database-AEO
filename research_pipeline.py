@@ -148,7 +148,7 @@ def discover(cur, client_id=None):
     return added
 
 
-def send(cur, conn, client_id=None, limit=None, dry_run=False, delay=1.0, platform=None,
+def send(cur, conn, client_id=None, limit=None, dry_run=False, delay=10.0, platform=None,
          queue_ids=None):
     """POST pending URLs to the n8n comment downloader, most-cited first."""
     cur.execute(
@@ -412,7 +412,7 @@ def main():
     ap.add_argument("--queue-id", type=int, action="append", dest="queue_ids",
                     help="send: re-send this queue row whatever its status (repeatable)")
     ap.add_argument("--dry-run", action="store_true", help="collect/send: show what would be sent")
-    ap.add_argument("--delay", type=float, default=1.0, help="seconds between n8n posts (default 1)")
+    ap.add_argument("--delay", type=float, default=10.0, help="seconds between n8n posts (default 10)")
     ap.add_argument("--workers", type=int, default=4, help="parallel analysis batches (default 4)")
     ap.add_argument("--skip-questions", action="store_true", help="process: don't rebuild question lists")
     args = ap.parse_args()
