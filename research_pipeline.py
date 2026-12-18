@@ -178,28 +178,35 @@ def send(cur, conn, client_id=None, limit=None, dry_run=False, delay=1.0, platfo
     for r in todo:
         payload = {"queue_id": r["id"], "client": r["slug"], "client_name": r["name"],
                    "platform": r["platform"], "url": r["url"], "external_id": r["external_id"]}
+        attempts = r["attempts"] + 1
+        # Mark it sent BEFORE posting: if the webhook only answers once the
+        # workflow is done, n8n's callback (queue-result) lands before this
+        # loop would otherwise record the send - and must not be overwritten.
+        cur.execute(
+            """UPDATE research_url_queue SET attempts = %s, status = 'sent',
+                      sent_at = now(), last_error = NULL WHERE id = %s""",
+            (attempts, r["id"]))
+        conn.commit()
         err = None
         try:
-            resp = httpx.post(N8N_WEBHOOK, json=payload, timeout=60)
+            resp = httpx.post(N8N_WEBHOOK, json=payload,
+                              timeout=httpx.Timeout(120, connect=15))
             if resp.status_code >= 300:
                 err = f"n8n HTTP {resp.status_code}: {resp.text[:200]}"
+        except httpx.ReadTimeout:
+            pass            # n8n has it and is still working: stays 'sent', the callback will report
         except httpx.HTTPError as e:
             err = f"n8n unreachable: {e}"[:300]
-        attempts = r["attempts"] + 1
         if err:
             failed += 1
             cur.execute(
-                """UPDATE research_url_queue SET attempts = %s, last_error = %s,
+                """UPDATE research_url_queue SET last_error = %s,
                           status = CASE WHEN %s >= %s THEN 'failed' ELSE 'pending' END
-                    WHERE id = %s""",
-                (attempts, err, attempts, MAX_ATTEMPTS, r["id"]))
+                    WHERE id = %s AND status = 'sent'""",
+                (err, attempts, MAX_ATTEMPTS, r["id"]))
             log(f"  send failed [{r['slug']}] {r['url']}: {err}")
         else:
             sent += 1
-            cur.execute(
-                """UPDATE research_url_queue SET attempts = %s, status = 'sent',
-                          sent_at = now(), last_error = NULL WHERE id = %s""",
-                (attempts, r["id"]))
         conn.commit()                       # progress survives a crash mid-run
         if failed >= 5 and sent == 0:
             log("send: first 5 sends all failed - stopping (is n8n up?)")
