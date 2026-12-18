@@ -250,6 +250,8 @@ def record_result(queue_id, comments_saved=None, error=None):
     with 0 comments, which would otherwise look like a failure and be
     re-sent; an error re-queues it, or fails it after MAX_ATTEMPTS."""
     error = (error or "").strip() or None
+    if error and error.lower() in ("null", "none", "undefined", "false", "[]", "{}"):
+        error = None                        # n8n expressions often turn an empty value into "null"
     if error and NO_COMMENTS_RE.search(error):
         error, comments_saved = None, 0     # n8n reports an empty thread/video as an error
     with get_conn() as conn, conn.cursor() as cur:
