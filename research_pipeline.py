@@ -27,8 +27,10 @@ The loop, once a week (deploy/research-*.timer):
             4. analyze: analyze_comments.py on every client's unanalyzed
                comments (v2 prompt; old rows are never touched).
             5. questions: rebuild the client-ready question list
-               (client_questions.py) for every client that got newly
-               analyzed comments since its last list.
+               (client_questions.py) for a client once it has
+               REBUILD_MIN_NEW (100) new questions since its last list, or
+               its list is older than REBUILD_MAX_DAYS (30) and anything
+               new came in (--force-lists: any new question).
 
 Payload sent to n8n, one POST per URL:
     {"queue_id": 12, "client": "groove-life", "client_name": "Groove Life",
@@ -53,7 +55,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 from dotenv import load_dotenv
@@ -66,6 +68,8 @@ N8N_WEBHOOK = os.getenv("N8N_RESEARCH_WEBHOOK", "")
 MAX_ATTEMPTS = 3
 SENT_TIMEOUT_H = 24          # a sent URL not stored after this long is retried
 MIN_QUESTIONS = 20           # fewer analyzed questions than this: no list built
+REBUILD_MIN_NEW = 100        # rebuild a client's list once this many new questions came in...
+REBUILD_MAX_DAYS = 30        # ...or its list is older than this and anything new arrived
 LOCK_KEY = 72_513_001        # pg advisory lock id for this pipeline
 
 # Pull a thread / video id out of a cited URL. Channel, playlist and wiki
@@ -308,25 +312,51 @@ def clients_to_analyze(cur, client_id=None):
     return cur.fetchall()
 
 
-def clients_needing_questions(cur, client_id=None):
-    """Clients with analysis rows newer than their latest question list."""
+def clients_needing_questions(cur, client_id=None, force=False):
+    """Clients whose question list is due: none yet, or at least
+    REBUILD_MIN_NEW new questions since the last list, or the last list is
+    older than REBUILD_MAX_DAYS and something new came in. A rebuild is
+    ~$0.13 of gpt-4.1, the biggest running cost - so a client with a
+    handful of new questions waits instead of rebuilding every week.
+    force: any client with anything new (process --force-lists)."""
     cur.execute(
         """
+        WITH last AS (SELECT client_id, max(run_at) AS last_list
+                        FROM client_questions GROUP BY client_id)
         SELECT c.slug, count(*) FILTER (WHERE a.is_question) AS questions,
-               max(a.analyzed_at) AS last_analyzed,
-               (SELECT max(run_at) FROM client_questions q WHERE q.client_id = c.id) AS last_list
-          FROM research_comment_analysis a JOIN clients c ON c.id = a.client_id
+               count(*) FILTER (WHERE a.is_question
+                                  AND (l.last_list IS NULL OR a.analyzed_at > l.last_list)) AS new_questions,
+               max(a.analyzed_at) AS last_analyzed, l.last_list
+          FROM research_comment_analysis a
+          JOIN clients c ON c.id = a.client_id
+          LEFT JOIN last l ON l.client_id = c.id
          WHERE (%(c)s::int IS NULL OR a.client_id = %(c)s)
-         GROUP BY c.id, c.slug
+         GROUP BY c.id, c.slug, l.last_list
         """,
         {"c": client_id},
     )
-    return [r for r in cur.fetchall()
-            if r["questions"] >= MIN_QUESTIONS
-            and (r["last_list"] is None or r["last_analyzed"] > r["last_list"])]
+    due = []
+    for r in cur.fetchall():
+        if r["questions"] < MIN_QUESTIONS:
+            continue
+        if r["last_list"] is None:
+            r["why"] = "no list yet"
+        elif r["new_questions"] >= REBUILD_MIN_NEW:
+            r["why"] = f"{r['new_questions']} new questions"
+        elif r["new_questions"] and (force or r["last_list"] < datetime.now(timezone.utc)
+                                     - timedelta(days=REBUILD_MAX_DAYS)):
+            r["why"] = f"{r['new_questions']} new questions, " + (
+                "forced" if force else f"list older than {REBUILD_MAX_DAYS} days")
+        else:
+            if r["new_questions"]:
+                log(f"questions: {r['slug']} waits - {r['new_questions']} new "
+                    f"(< {REBUILD_MIN_NEW}), list from {r['last_list']:%Y-%m-%d}")
+            continue
+        due.append(r)
+    return due
 
 
-def process(client=None, workers=4, skip_questions=False):
+def process(client=None, workers=4, skip_questions=False, force_lists=False):
     from analyze_comments import analyze_comments
     from client_questions import build
 
@@ -350,9 +380,9 @@ def process(client=None, workers=4, skip_questions=False):
 
     if not skip_questions:
         with get_conn() as conn, conn.cursor() as cur:
-            stale = clients_needing_questions(cur, cid)
+            stale = clients_needing_questions(cur, cid, force=force_lists)
         for r in stale:
-            log(f"questions: rebuilding {r['slug']} ({r['questions']:,} questions)")
+            log(f"questions: rebuilding {r['slug']} ({r['questions']:,} questions; {r['why']})")
             try:
                 res = build(r["slug"])
                 totals["lists_built"].append(r["slug"])
@@ -415,6 +445,8 @@ def main():
     ap.add_argument("--delay", type=float, default=10.0, help="seconds between n8n posts (default 10)")
     ap.add_argument("--workers", type=int, default=4, help="parallel analysis batches (default 4)")
     ap.add_argument("--skip-questions", action="store_true", help="process: don't rebuild question lists")
+    ap.add_argument("--force-lists", action="store_true",
+                    help="process: rebuild every list with anything new, ignoring the 100-question / 30-day rule")
     args = ap.parse_args()
 
     if args.step == "status":
@@ -422,7 +454,8 @@ def main():
 
     def run():
         if args.step == "process":
-            return process(args.client, workers=args.workers, skip_questions=args.skip_questions)
+            return process(args.client, workers=args.workers, skip_questions=args.skip_questions,
+                           force_lists=args.force_lists)
         with get_conn() as conn, conn.cursor() as cur:
             cid = _client_filter(cur, args.client)
             commit = conn.rollback if args.dry_run else conn.commit   # dry run writes nothing
