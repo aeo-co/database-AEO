@@ -15,9 +15,11 @@ them at all.
 
 Batches BATCH_SIZE comments into one OpenAI call (not one call per
 comment) - the real cost lever. Model is configurable via OPENAI_MODEL
-(default gpt-4o-mini) since the cheapest-suitable model changes over
-time and whatever's hardcoded here may not be current when you read
-this.
+(default gpt-6-luna since 2026-12-19; rows before that are gpt-4o-mini -
+the model column says which). Reasoning models (gpt-5*/gpt-6*/o*) get
+OPENAI_REASONING_EFFORT (default low) instead of temperature. In a
+300-comment A/B with the same v2 prompt, luna dropped most of mini's
+rhetorical / thread-only / statement "questions" at about the same cost.
 """
 import argparse
 import json
@@ -33,7 +35,9 @@ from db import get_conn
 
 load_dotenv()
 
-MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+MODEL = os.getenv("OPENAI_MODEL", "gpt-6-luna")
+REASONING_EFFORT = os.getenv("OPENAI_REASONING_EFFORT", "low")
+IS_REASONING_MODEL = MODEL.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
 BATCH_SIZE = 25
 # Bump when SYSTEM_PROMPT changes meaning, so rows from different prompts can be
 # told apart (research_comment_analysis.prompt_version). v1 = original prompt
@@ -220,8 +224,10 @@ def analyze_batch(batch: list) -> tuple:
     payload = [{"id": r["id"], "text": r["body"][:2000]} for r in batch]
     resp = _openai().chat.completions.create(
         model=MODEL,
-        temperature=0,  # classification/extraction, not creative generation -
-                        # consistency run-to-run matters more than variety
+        # classification/extraction, not creative generation - consistency
+        # run-to-run matters more than variety. Reasoning models reject
+        # temperature; low effort keeps their (output-billed) thinking short.
+        **({"reasoning_effort": REASONING_EFFORT} if IS_REASONING_MODEL else {"temperature": 0}),
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": json.dumps(payload)},
