@@ -1,0 +1,596 @@
+{
+  "name": "Multi-Client Analytics Sync - Shopify Orders",
+  "nodes": [
+    {
+      "id": "a9192eec-438e-59ed-99a9-b8f24d73471b",
+      "name": "When Called by Client Sync",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "e5b87ff6-4a45-5af7-9abd-3bdc8838a37d",
+      "name": "Token State",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Entry point for the first sign-in and for a refresh after a 401 (expired token).\nconst j = $input.first().json;\nconst { token, ...rest } = j; // never carry an old token into a refresh\nreturn [{ json: { ...rest, refreshed: !!j.refreshed } }];\n"
+      }
+    },
+    {
+      "id": "e4e3615a-7b44-5522-8958-9a2794f32382",
+      "name": "Route to Store Credential",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "fdac1b7f-e976-5d40-810d-849619088ccc",
+                    "leftValue": "={{ $json.secret_ref }}",
+                    "rightValue": "REPLACE_WITH_N8N_CREDENTIAL_NAME",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "REPLACE_WITH_N8N_CREDENTIAL_NAME"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra",
+          "renameFallbackOutput": "Unknown credential"
+        }
+      }
+    },
+    {
+      "id": "2a17708b-1fc7-57f6-badd-4f9a952805cc",
+      "name": "Shopify Token: REPLACE_WITH_N8N_CREDENTIAL_NAME",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        700,
+        200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://{{ $json.shop }}.myshopify.com/admin/oauth/access_token",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpCustomAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/x-www-form-urlencoded"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\"grant_type\": \"client_credentials\"}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpCustomAuth": {
+          "id": "REPLACE_SHOPIFY_STORE_CREDENTIAL_ID",
+          "name": "REPLACE_WITH_N8N_CREDENTIAL_NAME"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "8839492c-5129-5367-b65d-184250b0ec1b",
+      "name": "Unknown Credential",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        420
+      ],
+      "parameters": {
+        "jsCode": "const j = $input.first().json;\nthrow new Error(`No Shopify token step for the n8n credential \"${j.secret_ref}\" (client ${j.client_id}). ` +\n  'In the \"Shopify Orders Sync\" workflow, add a rule for this credential name to \"Route to Store Credential\" ' +\n  'and a copy of a \"Shopify Token: ...\" node that uses that credential.');\n"
+      }
+    },
+    {
+      "id": "0783c918-7304-560b-a74e-614556cb569d",
+      "name": "Check Token",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Validates the client-credentials grant response. The token lives only in this execution.\nconst st = $('Token State').first().json;\nconst r = $input.first().json || {};\nlet body = r.body;\nif (typeof body === 'string') { try { body = JSON.parse(body); } catch (e) { body = { raw: body }; } }\nbody = body || {};\nif (r.statusCode !== 200 || !body.access_token) {\n  const reason = body.error_description || body.error || body.errors || body.raw || (r.error && r.error.message) || 'no access_token in response';\n  throw new Error(`Shopify sign-in failed for ${st.shop} (HTTP ${r.statusCode ?? 'no response'}): ` +\n    `${typeof reason === 'string' ? reason : JSON.stringify(reason)}. Check the client ID and secret in the n8n ` +\n    `credential \"${st.secret_ref}\" and that the app is installed on the store.`);\n}\nconst scopes = String(body.scope || '').split(',').map((s) => s.trim()).filter(Boolean);\nconst notes = new Set(st.notes || []);\nif (!scopes.includes('read_orders') && !scopes.includes('write_orders')) {\n  throw new Error(`The app for ${st.shop} has no read_orders scope (granted: ${scopes.join(', ') || 'none'})`);\n}\nconst needsOld = DateTime.fromISO(st.since) < DateTime.now().minus({ days: 60 });\nif (needsOld && !scopes.includes('read_all_orders')) {\n  notes.add(`${st.shop} lacks the read_all_orders scope: orders older than 60 days are not returned by Shopify`);\n}\nreturn [{ json: {\n  ...st, token: body.access_token, scopes, notes: [...notes],\n  cursor: st.cursor ?? null, page: st.page || 0, rows_total: st.rows_total || 0,\n  attempt: 0, throttle_retries: st.throttle_retries || 0\n} }];\n"
+      }
+    },
+    {
+      "id": "c5bf6772-dbda-52aa-99ac-fbd2af2418f9",
+      "name": "Page Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1180,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// One page of orders. 40 orders/page keeps the requested query cost (about 23 points per\n// order with these fields) under Shopify's 1,000-point limit for a single query.\nconst PAGE_SIZE = 40;\nconst GQL = \"query SyncOrders($first: Int!, $after: String, $search: String!) {\\n  orders(first: $first, after: $after, query: $search, sortKey: UPDATED_AT) {\\n    pageInfo { hasNextPage endCursor }\\n    nodes {\\n      id name createdAt updatedAt processedAt cancelledAt test sourceName\\n      app { name }\\n      channelInformation { channelDefinition { channelName } }\\n      currencyCode displayFinancialStatus displayFulfillmentStatus\\n      totalPriceSet { shopMoney { amount } }\\n      currentTotalPriceSet { shopMoney { amount } }\\n      subtotalPriceSet { shopMoney { amount } }\\n      totalDiscountsSet { shopMoney { amount } }\\n      totalTaxSet { shopMoney { amount } }\\n      totalShippingPriceSet { shopMoney { amount } }\\n      totalRefundedSet { shopMoney { amount } }\\n      customerJourneySummary {\\n        firstVisit { source referrerUrl landingPage utmParameters { source medium campaign } }\\n        lastVisit { source referrerUrl landingPage utmParameters { source medium campaign } }\\n      }\\n    }\\n  }\\n}\";\nconst s = $input.first().json;\nlet search = `updated_at:>='${s.since}'`;\nif (s.until) search += ` AND updated_at:<'${s.until}'`;\nreturn [{ json: { ...s, search, request_body: { query: GQL, variables: { first: PAGE_SIZE, after: s.cursor || null, search } } } }];\n"
+      }
+    },
+    {
+      "id": "72ef489e-9cfa-51be-aeeb-e180da18713c",
+      "name": "Shopify GraphQL",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1400,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://{{ $json.shop }}.myshopify.com/admin/api/{{ $json.api_version }}/graphql.json",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Shopify-Access-Token",
+              "value": "={{ $json.token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.request_body) }}",
+        "options": {
+          "timeout": 60000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "8b9f66dd-47db-53ac-80a4-7d4a26e90f18",
+      "name": "Handle Shopify Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1620,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const MAX_RETRIES = 6, MAX_THROTTLE_RETRIES = 10;\nconst st = $('Page Request').first().json;\nconst { request_body, ...state } = st;\nconst r = $input.first().json || {};\nconst status = typeof r.statusCode === 'number' ? r.statusCode : null;\nlet body = r.body;\nif (typeof body === 'string') { try { body = JSON.parse(body); } catch (e) { /* keep text */ } }\n\nif (status === 401 && !state.refreshed) {\n  return [{ json: { ...state, refreshed: true, next: 'refresh' } }];    // token expired: get a new one once\n}\nif (status === null || [429, 500, 502, 503, 504].includes(status)) {\n  const attempt = (state.attempt || 0) + 1;\n  const msg = status === null ? `Network error: ${(r.error && (r.error.message || r.error)) || 'no response'}` : `HTTP ${status}`;\n  if (attempt > MAX_RETRIES) throw new Error(`Shopify ${state.shop}: ${msg} (gave up after ${MAX_RETRIES} retries)`);\n  return [{ json: { ...state, attempt, next: 'wait', wait_seconds: Math.min(2 ** attempt, 64) + Math.random() } }];\n}\nif (status !== 200) {\n  throw new Error(`Shopify ${state.shop}: HTTP ${status}: ${JSON.stringify(body).slice(0, 500)}`);\n}\nconst cost = (body && body.extensions && body.extensions.cost) || {};\nconst t = cost.throttleStatus || {};\nif (body.errors && body.errors.length) {\n  const throttled = body.errors.some((e) => e.extensions && e.extensions.code === 'THROTTLED');\n  if (throttled && (state.throttle_retries || 0) < MAX_THROTTLE_RETRIES) {\n    const need = cost.requestedQueryCost || 1000;\n    const wait = t.restoreRate ? Math.ceil((need - (t.currentlyAvailable || 0)) / t.restoreRate) + 1 : 10;\n    return [{ json: { ...state, throttle_retries: (state.throttle_retries || 0) + 1, next: 'wait', wait_seconds: Math.max(wait, 1) } }];\n  }\n  throw new Error(`Shopify ${state.shop} GraphQL error: ${JSON.stringify(body.errors).slice(0, 800)}`);\n}\nconst conn = body.data && body.data.orders;\nif (!conn) throw new Error(`Shopify ${state.shop}: unexpected response ${JSON.stringify(body).slice(0, 500)}`);\n\nconst notes = new Set(state.notes || []);\nconst warn = body.extensions && body.extensions.search;\nif (warn && warn.length) notes.add('Shopify search warning: ' + JSON.stringify(warn).slice(0, 300));\n\nconst money = (x) => (x && x.shopMoney && x.shopMoney.amount != null ? Number(x.shopMoney.amount) : null);\nconst byId = new Map();\nfor (const o of conn.nodes || []) {\n  const cj = o.customerJourneySummary || null;\n  const v = (cj && (cj.lastVisit || cj.firstVisit)) || null;\n  const utm = (v && v.utmParameters) || {};\n  byId.set(o.id, {\n    order_id: o.id, order_name: o.name, created_at: o.createdAt, updated_at: o.updatedAt,\n    processed_at: o.processedAt, cancelled_at: o.cancelledAt, is_test: o.test, source_name: o.sourceName,\n    app_name: (o.app && o.app.name) || null,\n    sales_channel: (o.channelInformation && o.channelInformation.channelDefinition && o.channelInformation.channelDefinition.channelName) || null,\n    currency: o.currencyCode, financial_status: o.displayFinancialStatus, fulfillment_status: o.displayFulfillmentStatus,\n    total_price: money(o.totalPriceSet), current_total_price: money(o.currentTotalPriceSet),\n    subtotal_price: money(o.subtotalPriceSet), total_discounts: money(o.totalDiscountsSet),\n    total_tax: money(o.totalTaxSet), total_shipping: money(o.totalShippingPriceSet), total_refunded: money(o.totalRefundedSet),\n    referrer_url: (v && v.referrerUrl) || null, landing_page_url: (v && v.landingPage) || null,\n    utm_source: utm.source || null, utm_medium: utm.medium || null, utm_campaign: utm.campaign || null,\n    customer_journey: cj\n  });\n}\n// Wait before the next page if the bucket can't cover the next request.\nconst need = cost.requestedQueryCost || 0;\nlet wait = 0;\nif (t.restoreRate && (t.currentlyAvailable || 0) < need) wait = Math.ceil((need - t.currentlyAvailable) / t.restoreRate);\nreturn [{ json: {\n  ...state, attempt: 0, next: 'write', notes: [...notes], page_rows: [...byId.values()],\n  has_next: !!(conn.pageInfo && conn.pageInfo.hasNextPage), end_cursor: (conn.pageInfo && conn.pageInfo.endCursor) || null,\n  wait_seconds: wait, query_cost: need\n} }];\n"
+      }
+    },
+    {
+      "id": "d2fe7066-a3a3-5e8b-98a8-a1f1b6ce82ae",
+      "name": "Next Shopify Step",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1840,
+        300
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "a8b94a40-1e90-5ad1-87ec-12bef69b871c",
+                    "leftValue": "={{ $json.next }}",
+                    "rightValue": "write",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "write"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "f7f7fe89-8843-5f93-8e9a-042334ed1814",
+                    "leftValue": "={{ $json.next }}",
+                    "rightValue": "wait",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "wait"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "7a3794ee-1566-5f36-bfd0-310c9fe384df",
+                    "leftValue": "={{ $json.next }}",
+                    "rightValue": "refresh",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "refresh"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "4ff9ce4a-08f6-5ba2-b228-42949ffc6721",
+      "name": "Upsert Shopify Orders",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2080,
+        180
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO shopify_orders (\n  client_id, shop, order_id, order_name, created_at, updated_at, processed_at, cancelled_at,\n  is_test, source_name, app_name, sales_channel, currency, financial_status, fulfillment_status,\n  total_price, current_total_price, subtotal_price, total_discounts, total_tax, total_shipping, total_refunded,\n  referrer_url, landing_page_url, utm_source, utm_medium, utm_campaign, customer_journey, run_id, loaded_at)\nSELECT $2, $4, r.order_id, r.order_name, r.created_at, r.updated_at, r.processed_at, r.cancelled_at,\n       r.is_test, r.source_name, r.app_name, r.sales_channel, r.currency, r.financial_status, r.fulfillment_status,\n       r.total_price, r.current_total_price, r.subtotal_price, r.total_discounts, r.total_tax, r.total_shipping, r.total_refunded,\n       r.referrer_url, r.landing_page_url, r.utm_source, r.utm_medium, r.utm_campaign, r.customer_journey, $3, now()\nFROM jsonb_to_recordset($1::jsonb) AS r(\n  order_id text, order_name text, created_at timestamptz, updated_at timestamptz, processed_at timestamptz,\n  cancelled_at timestamptz, is_test boolean, source_name text, app_name text, sales_channel text, currency text,\n  financial_status text, fulfillment_status text, total_price numeric, current_total_price numeric,\n  subtotal_price numeric, total_discounts numeric, total_tax numeric, total_shipping numeric, total_refunded numeric,\n  referrer_url text, landing_page_url text, utm_source text, utm_medium text, utm_campaign text, customer_journey jsonb)\nON CONFLICT (client_id, order_id) DO UPDATE SET\n  shop = EXCLUDED.shop, order_name = EXCLUDED.order_name, created_at = EXCLUDED.created_at,\n  updated_at = EXCLUDED.updated_at, processed_at = EXCLUDED.processed_at, cancelled_at = EXCLUDED.cancelled_at,\n  is_test = EXCLUDED.is_test, source_name = EXCLUDED.source_name, app_name = EXCLUDED.app_name,\n  sales_channel = EXCLUDED.sales_channel, currency = EXCLUDED.currency, financial_status = EXCLUDED.financial_status,\n  fulfillment_status = EXCLUDED.fulfillment_status, total_price = EXCLUDED.total_price,\n  current_total_price = EXCLUDED.current_total_price, subtotal_price = EXCLUDED.subtotal_price,\n  total_discounts = EXCLUDED.total_discounts, total_tax = EXCLUDED.total_tax, total_shipping = EXCLUDED.total_shipping,\n  total_refunded = EXCLUDED.total_refunded, referrer_url = EXCLUDED.referrer_url,\n  landing_page_url = EXCLUDED.landing_page_url, utm_source = EXCLUDED.utm_source, utm_medium = EXCLUDED.utm_medium,\n  utm_campaign = EXCLUDED.utm_campaign, customer_journey = EXCLUDED.customer_journey,\n  run_id = EXCLUDED.run_id, loaded_at = now();",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.page_rows), Number($json.client_id), Number($json.run_id), $json.shop ] }}",
+          "queryBatching": "transaction"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_N8N_SYNC_CREDENTIAL_ID",
+          "name": "Postgres (n8n_sync)"
+        }
+      },
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "4226f429-1195-5564-a34f-40f5233ca8e8",
+      "name": "Advance Cursor",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2300,
+        180
+      ],
+      "parameters": {
+        "jsCode": "const n = $('Handle Shopify Response').first().json;\nconst { page_rows, ...rest } = n;\nreturn [{ json: { ...rest, cursor: n.end_cursor, page: (n.page || 0) + 1,\n  rows_total: (n.rows_total || 0) + page_rows.length, next: null } }];\n"
+      }
+    },
+    {
+      "id": "51e6956c-60a9-53f5-90ef-302821ae4a9b",
+      "name": "IF: More Pages",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2520,
+        180
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "b32522d6-3abd-508d-b3c8-2adcf64619c4",
+              "leftValue": "={{ $json.has_next && $json.page < 5000 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "e016e2ed-21d8-5f5c-8ec9-478004c92ca9",
+      "name": "Wait (Rate Limit / Backoff)",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        2080,
+        460
+      ],
+      "parameters": {
+        "resume": "timeInterval",
+        "amount": "={{ Math.max(Number($json.wait_seconds) || 0, 0.2) }}",
+        "unit": "seconds"
+      },
+      "webhookId": "ab22d08e-751a-5623-a6ad-bc3783ecdf7c"
+    },
+    {
+      "id": "8f7bc238-e297-5786-a220-ddd83ad15e01",
+      "name": "Return Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2740,
+        260
+      ],
+      "parameters": {
+        "jsCode": "// Only counts and notes go back: the access token never leaves this workflow.\nconst s = $input.first().json;\nreturn [{ json: {\n  job_result: true, source: 'shopify', report: 'shopify', period_kind: 'day', status: 'success',\n  rows: s.rows_total || 0, pages: s.page || 0, from: s.from, to: s.to, mode: s.mode,\n  error: null, notes: s.notes || [], query_cost_per_page: s.query_cost || null\n} }];\n"
+      }
+    }
+  ],
+  "connections": {
+    "When Called by Client Sync": {
+      "main": [
+        [
+          {
+            "node": "Token State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Token State": {
+      "main": [
+        [
+          {
+            "node": "Route to Store Credential",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route to Store Credential": {
+      "main": [
+        [
+          {
+            "node": "Shopify Token: REPLACE_WITH_N8N_CREDENTIAL_NAME",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Unknown Credential",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shopify Token: REPLACE_WITH_N8N_CREDENTIAL_NAME": {
+      "main": [
+        [
+          {
+            "node": "Check Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Token": {
+      "main": [
+        [
+          {
+            "node": "Page Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Page Request": {
+      "main": [
+        [
+          {
+            "node": "Shopify GraphQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shopify GraphQL": {
+      "main": [
+        [
+          {
+            "node": "Handle Shopify Response",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Handle Shopify Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Handle Shopify Response": {
+      "main": [
+        [
+          {
+            "node": "Next Shopify Step",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Next Shopify Step": {
+      "main": [
+        [
+          {
+            "node": "Upsert Shopify Orders",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait (Rate Limit / Backoff)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Token State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Shopify Orders": {
+      "main": [
+        [
+          {
+            "node": "Advance Cursor",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Advance Cursor": {
+      "main": [
+        [
+          {
+            "node": "IF: More Pages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: More Pages": {
+      "main": [
+        [
+          {
+            "node": "Wait (Rate Limit / Backoff)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait (Rate Limit / Backoff)": {
+      "main": [
+        [
+          {
+            "node": "Page Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "pinData": {}
+}

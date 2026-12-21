@@ -1,0 +1,1272 @@
+{
+  "name": "Multi-Client Analytics Sync - Client",
+  "nodes": [
+    {
+      "id": "4f4044b0-889d-50eb-8edd-8875d9c15837",
+      "name": "When Called by Parent",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        400
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "417ae311-06d8-55c8-89f0-8c9bd1857156",
+      "name": "Load Sync State",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        400
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  EXISTS (SELECT 1 FROM ga4_by_source       WHERE client_id = $1) AS ga4_source_has_rows,\n  EXISTS (SELECT 1 FROM ga4_by_channel_page WHERE client_id = $1) AS ga4_page_has_rows,\n  EXISTS (SELECT 1 FROM gsc_totals          WHERE client_id = $1) AS gsc_totals_has_rows,\n  EXISTS (SELECT 1 FROM gsc_by_query_page   WHERE client_id = $1) AS gsc_query_page_has_rows,\n  (SELECT max(updated_at) FROM shopify_orders WHERE client_id = $1) AS shopify_max_updated_at;",
+        "options": {
+          "queryReplacement": "={{ [ Number($json.client_id) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_N8N_SYNC_CREDENTIAL_ID",
+          "name": "Postgres (n8n_sync)"
+        }
+      }
+    },
+    {
+      "id": "33f9657f-7be0-5007-981d-bc45a45be578",
+      "name": "IF: GA4 Needed",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        400
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "16b38d82-ef05-58d4-8483-5adc6b3920e1",
+              "leftValue": "={{ $('When Called by Parent').first().json.enabled_sources.includes('ga4') && !!$('When Called by Parent').first().json.ga4_property_id && ['', 'ga4'].includes($('When Called by Parent').first().json.options.source) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "78903cca-05c9-54c7-8591-9cbf744efaa3",
+      "name": "GA4: Get Property Timezone",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        300
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "=https://analyticsadmin.googleapis.com/v1beta/properties/{{ $('When Called by Parent').first().json.ga4_property_id }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleApi",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_GOOGLE_SERVICE_ACCOUNT_CREDENTIAL_ID",
+          "name": "Google Service Account (analytics sync)"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "7016862d-ec46-57bd-8daf-7a1a0f8812f2",
+      "name": "Plan Jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        400
+      ],
+      "parameters": {
+        "jsCode": "// Plans every API pull (\"job\") for this client: one job per source x report x period batch.\n// Period rules:\n//   GA4  -> GA4 property timezone (read from the GA4 Admin API; client timezone if unreadable)\n//   GSC  -> America/Los_Angeles (how Google reports Search Console)\n//   GMC, Shopify -> client_sync_config.timezone\n// Week = Monday..Sunday, month = calendar month. Week/month rows are pulled for that exact\n// range (never summed from days). Day rows are pulled as a window, in calendar-month chunks.\nconst ctx = $('When Called by Parent').first().json;\nconst st = $('Load Sync State').first().json;\nconst opt = ctx.options || {};\nconst enabled = Array.isArray(ctx.enabled_sources) ? ctx.enabled_sources : [];\nconst clientTz = ctx.timezone || 'UTC';\nconst SHOPIFY_API_VERSION = '2026-10'; // latest stable Admin API version as of Dec 2026\n\nconst wantSource = (s) => !opt.source || opt.source === s;\nconst wantKind = (k) => !opt.period_kind || opt.period_kind === k;\nconst manual = !!(opt.date_from && opt.date_to);\nconst ymd = (d) => d.toISODate();\nconst at = (s, tz) => DateTime.fromISO(String(s).slice(0, 10), { zone: tz }).startOf('day');\nconst minD = (a, b) => (a < b ? a : b);\nconst maxD = (a, b) => (a > b ? a : b);\n\nfunction monthChunks(from, to) {\n  const out = [];\n  let s = from;\n  while (s <= to) {\n    const e = minD(s.endOf('month').startOf('day'), to);\n    out.push([s, e]);\n    s = e.plus({ days: 1 });\n  }\n  return out;\n}\nfunction weeksInside(from, to) {\n  const out = [];\n  let w = from.startOf('week'); // luxon weeks are ISO: Monday\n  if (w < from) w = w.plus({ weeks: 1 });\n  while (w.plus({ days: 6 }) <= to) { out.push(w); w = w.plus({ weeks: 1 }); }\n  return out;\n}\nfunction monthsInside(from, to) {\n  const out = [];\n  let m = from.startOf('month');\n  if (m < from) m = m.plus({ months: 1 });\n  while (m.endOf('month').startOf('day') <= to) { out.push(m); m = m.plus({ months: 1 }); }\n  return out;\n}\nfunction uniq(list) {\n  const m = new Map();\n  for (const d of list) m.set(ymd(d), d);\n  return [...m.values()].sort((a, b) => a - b);\n}\n\nconst jobs = [];\nconst skipped = [];\nconst base = {\n  kind: 'google', client_id: ctx.client_id, run_id: ctx.run_id,\n  attempt: 0, offset: 0, page_token: null, pages: 0, rows: [], flags: {}\n};\n\nfunction periodJobs(source, reports, tz, today, lagDays, dayChunks, weeks, months, extra) {\n  const cutoff = ymd(today.minus({ days: lagDays })); // period_end later than this => is_partial\n  const add = (report, kind, from, periodEnd, periodStart) => {\n    const apiTo = minD(periodEnd, today); // never ask for days that haven't happened yet\n    if (apiTo < from) return;\n    jobs.push({\n      ...base, ...extra, source, report, period_kind: kind,\n      from: ymd(from), to: ymd(apiTo),\n      period_start: periodStart ? ymd(periodStart) : null,\n      period_end: kind === 'day' ? null : ymd(periodEnd),\n      partial_cutoff: cutoff, tz\n    });\n  };\n  for (const report of reports) {\n    if (wantKind('day')) for (const [f, t] of dayChunks) add(report, 'day', f, t, null);\n    if (wantKind('week')) for (const w of weeks) add(report, 'week', w, w.plus({ days: 6 }), w);\n    if (wantKind('month')) for (const m of months) add(report, 'month', m, m.endOf('month').startOf('day'), m);\n  }\n}\n\n// ---------------- GA4 ----------------\nif (wantSource('ga4') && enabled.includes('ga4')) {\n  if (!ctx.ga4_property_id) {\n    skipped.push({ source: 'ga4', reason: 'ga4_property_id is empty' });\n  } else {\n    const notes = [];\n    let tz = clientTz;\n    const p = $('GA4: Get Property Timezone').isExecuted ? $('GA4: Get Property Timezone').first().json : null;\n    if (p && p.statusCode === 200 && p.body && p.body.timeZone) {\n      tz = p.body.timeZone;\n    } else {\n      const why = p ? (p.statusCode ? `HTTP ${p.statusCode}` : (p.error && (p.error.message || p.error)) || 'no response') : 'not requested';\n      notes.push(`GA4 property timezone could not be read (${why}); periods use the client timezone ${clientTz}`);\n    }\n    const today = DateTime.now().setZone(tz).startOf('day');\n    const yday = today.minus({ days: 1 });\n    let days = [], weeks = [], months = [], mode;\n    if (manual) {\n      mode = 'manual';\n      const f = at(opt.date_from, tz), t = at(opt.date_to, tz);\n      days = monthChunks(f, minD(t, yday));\n      weeks = weeksInside(f, t);\n      months = monthsInside(f, t);\n    } else {\n      const firstRun = !(st.ga4_source_has_rows && st.ga4_page_has_rows);\n      if (firstRun) {\n        mode = 'backfill';\n        const start = ctx.backfill_from_text ? at(ctx.backfill_from_text, tz) : today.minus({ days: 90 });\n        days = monthChunks(start, yday);\n        weeks = weeksInside(start, yday);\n        months = monthsInside(start, yday);\n      } else {\n        mode = 'daily';\n        days = [[today.minus({ days: 4 }), yday]];\n      }\n      const cw = today.startOf('week');\n      weeks.push(cw.minus({ weeks: 1 }), cw);\n      const cm = today.startOf('month');\n      months.push(cm);\n      if (today.day <= 5) months.push(cm.minus({ months: 1 }));\n    }\n    periodJobs('ga4', ['ga4_channel_page', 'ga4_source'], tz, today, 2, days, uniq(weeks), uniq(months),\n      { property: String(ctx.ga4_property_id), mode, notes });\n  }\n}\n\n// ---------------- GSC ----------------\nif (wantSource('gsc') && enabled.includes('gsc')) {\n  if (!ctx.gsc_property_url) {\n    skipped.push({ source: 'gsc', reason: 'gsc_property_url is empty' });\n  } else {\n    const tz = 'America/Los_Angeles';\n    const notes = [];\n    const today = DateTime.now().setZone(tz).startOf('day');\n    const lastDay = today.minus({ days: 2 });\n    const earliest = today.minus({ months: 16 }).plus({ days: 1 }); // GSC keeps 16 months\n    let days = [], weeks = [], months = [], mode;\n    if (manual) {\n      mode = 'manual';\n      let f = at(opt.date_from, tz);\n      const t = at(opt.date_to, tz);\n      if (f < earliest) { notes.push(`Start moved from ${ymd(f)} to ${ymd(earliest)}: Search Console keeps 16 months`); f = earliest; }\n      days = monthChunks(f, minD(t, today));\n      weeks = weeksInside(f, t);\n      months = monthsInside(f, t);\n    } else {\n      const firstRun = !(st.gsc_totals_has_rows && st.gsc_query_page_has_rows);\n      if (firstRun) {\n        mode = 'backfill';\n        let start = ctx.backfill_from_text ? at(ctx.backfill_from_text, tz) : today.minus({ days: 90 });\n        if (start < earliest) { notes.push(`Backfill start moved from ${ymd(start)} to ${ymd(earliest)}: Search Console keeps 16 months`); start = earliest; }\n        days = monthChunks(start, lastDay);\n        weeks = weeksInside(start, lastDay);\n        months = monthsInside(start, lastDay);\n      } else {\n        mode = 'daily';\n        days = [[today.minus({ days: 8 }), lastDay]]; // the last 7 days ending 2 days ago\n      }\n      const cw = today.startOf('week');\n      weeks.push(cw.minus({ weeks: 1 }), cw);\n      const cm = today.startOf('month');\n      months.push(cm);\n      if (today.day <= 5) months.push(cm.minus({ months: 1 }));\n    }\n    periodJobs('gsc', ['gsc_query_page', 'gsc_totals'], tz, today, 3, days, uniq(weeks), uniq(months),\n      { site: ctx.gsc_property_url, search_type: 'web', mode, notes });\n  }\n}\n\n// ---------------- GMC (daily snapshot) ----------------\nif (wantSource('gmc') && enabled.includes('gmc')) {\n  if (!ctx.gmc_account_id) {\n    skipped.push({ source: 'gmc', reason: 'gmc_account_id is empty' });\n  } else if (wantKind('day')) {\n    const today = ymd(DateTime.now().setZone(clientTz));\n    jobs.push({ ...base, source: 'gmc', report: 'gmc', period_kind: 'day', account: String(ctx.gmc_account_id),\n      snapshot_date: today, from: today, to: today, mode: 'snapshot', notes: [] });\n  }\n}\n\n// ---------------- Shopify (incremental orders) ----------------\nif (wantSource('shopify') && enabled.includes('shopify')) {\n  if (!ctx.shopify_shop_subdomain || !ctx.shopify_secret_ref) {\n    skipped.push({ source: 'shopify', reason: 'shopify_shop_subdomain or shopify_secret_ref is empty' });\n  } else if (wantKind('day')) {\n    const now = DateTime.now().setZone(clientTz);\n    let since, until = null, mode;\n    if (manual) {\n      mode = 'manual';\n      since = at(opt.date_from, clientTz);\n      until = at(opt.date_to, clientTz).plus({ days: 1 });\n    } else if (st.shopify_max_updated_at) {\n      mode = 'incremental';\n      since = DateTime.fromISO(new Date(st.shopify_max_updated_at).toISOString()).minus({ days: 1 });\n    } else {\n      mode = 'backfill';\n      since = ctx.backfill_from_text ? at(ctx.backfill_from_text, clientTz) : now.startOf('day').minus({ days: 90 });\n    }\n    jobs.push({\n      kind: 'shopify', source: 'shopify', report: 'shopify', period_kind: 'day', mode,\n      client_id: ctx.client_id, run_id: ctx.run_id,\n      shop: ctx.shopify_shop_subdomain, secret_ref: ctx.shopify_secret_ref, api_version: SHOPIFY_API_VERSION,\n      since: since.toUTC().toISO(), until: until ? until.toUTC().toISO() : null,\n      from: since.toISO(), to: (until || now).toISO(), notes: []\n    });\n  }\n}\n\nconst out = jobs.map((j) => ({ json: j }));\nfor (const s of skipped) {\n  out.push({ json: { kind: 'noop', job_result: true, source: s.source, period_kind: null, status: 'skipped', rows: 0, error: s.reason, notes: [] } });\n}\nif (!out.length) {\n  out.push({ json: { kind: 'noop', job_result: true, source: null, period_kind: null, status: 'nothing', rows: 0, error: null, notes: [] } });\n}\nreturn out;\n"
+      }
+    },
+    {
+      "id": "304a428a-7eb5-5b1f-997e-da6723098c29",
+      "name": "Loop Over Jobs",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        1100,
+        400
+      ],
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      }
+    },
+    {
+      "id": "0ffa77c8-97e0-532a-aa8c-0689eb7a9d05",
+      "name": "Skip If Source Blocked",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        520
+      ],
+      "parameters": {
+        "jsCode": "const j = $input.first().json;\nconst sd = $getWorkflowStaticData('global');\nconst err = j.kind === 'google' && sd.breakerRun === $execution.id && sd.blocked && sd.blocked[j.source];\nif (!err) return [{ json: j }];\nreturn [{ json: { kind: 'noop', job_result: true, source: j.source, report: j.report, period_kind: j.period_kind,\n  from: j.from, to: j.to, mode: j.mode, status: 'failed', rows: 0, notes: j.notes || [],\n  error: err + ' (not retried for the remaining periods of this run)' } }];\n"
+      }
+    },
+    {
+      "id": "9525a441-922c-5859-b512-46c7cbc01d80",
+      "name": "Route Job",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1540,
+        520
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "3c774b5a-ac2a-522f-87c5-b096d146d6bb",
+                    "leftValue": "={{ $json.kind }}",
+                    "rightValue": "google",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "google"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "ce141d53-a703-56ae-891b-f28551edd273",
+                    "leftValue": "={{ $json.kind }}",
+                    "rightValue": "shopify",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "shopify"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "73087499-eeb0-5a21-8e3c-2c7f11233a31",
+                    "leftValue": "={{ $json.kind }}",
+                    "rightValue": "noop",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "noop"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "45274ee9-1d2b-5e04-b8ec-cd9db28b85a9",
+      "name": "Build Google Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1560,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Builds the next request (page) for a GA4 / GSC / Merchant API job.\nconst GA4_BASE = 'https://analyticsdata.googleapis.com';\nconst GSC_BASE = 'https://www.googleapis.com';\nconst GMC_BASE = 'https://merchantapi.googleapis.com';\nconst GA4_PAGE = 100000;   // API max is 250,000 rows per request\nconst GSC_PAGE = 25000;    // API max\nconst GMC_QUERY = \"SELECT id, offer_id, title, aggregated_reporting_context_status, item_issues FROM product_view \" +\n  \"WHERE aggregated_reporting_context_status IN ('NOT_ELIGIBLE_OR_DISAPPROVED', 'ELIGIBLE_LIMITED')\";\n\nconst s = $input.first().json;\nlet method = 'POST', url, body;\n\nif (s.source === 'ga4') {\n  const page = s.report === 'ga4_channel_page';\n  const dims = page ? ['sessionDefaultChannelGroup', 'landingPage'] : ['sessionSource'];\n  const mets = page\n    ? ['sessions', 'engagedSessions', 'totalUsers', 'newUsers', 'keyEvents', 'purchaseRevenue']\n    : ['sessions', 'engagedSessions', 'totalUsers', 'engagementRate', 'userEngagementDuration',\n       'eventCount', 'keyEvents', 'sessionKeyEventRate', 'totalRevenue'];\n  if (s.period_kind === 'day') dims.unshift('date');\n  url = `${GA4_BASE}/v1beta/properties/${s.property}:runReport`;\n  body = {\n    dateRanges: [{ startDate: s.from, endDate: s.to }],\n    dimensions: dims.map((name) => ({ name })),\n    metrics: mets.map((name) => ({ name })),\n    limit: GA4_PAGE, offset: s.offset || 0, keepEmptyRows: false\n  };\n} else if (s.source === 'gsc') {\n  const dims = s.report === 'gsc_query_page' ? ['query', 'page', 'device', 'country'] : [];\n  if (s.period_kind === 'day') dims.unshift('date');\n  url = `${GSC_BASE}/webmasters/v3/sites/${encodeURIComponent(s.site)}/searchAnalytics/query`;\n  body = { startDate: s.from, endDate: s.to, type: 'web', dataState: 'all', rowLimit: GSC_PAGE, startRow: s.offset || 0 };\n  if (dims.length) body.dimensions = dims;\n} else if (s.source === 'gmc') {\n  url = `${GMC_BASE}/reports/v1/accounts/${s.account}/reports:search`;\n  body = { query: GMC_QUERY, pageSize: 1000 };\n  if (s.page_token) body.pageToken = s.page_token;\n} else {\n  throw new Error('Unknown Google job source: ' + s.source);\n}\nreturn [{ json: { ...s, http: { method, url, body } } }];\n"
+      }
+    },
+    {
+      "id": "8b2f0fa1-6602-52b7-aac6-19439b9afce2",
+      "name": "Google API Request",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1780,
+        300
+      ],
+      "parameters": {
+        "method": "={{ $json.http.method }}",
+        "url": "={{ $json.http.url }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.http.body) }}",
+        "options": {
+          "timeout": 180000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_GOOGLE_SERVICE_ACCOUNT_CREDENTIAL_ID",
+          "name": "Google Service Account (analytics sync)"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "51696c13-b32a-53c6-99cc-587eef37aadd",
+      "name": "Handle Google Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2000,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Reads one page of a Google API response: retries 429/5xx/network errors with exponential\n// backoff, normalizes rows, decides whether to fetch the next page, and dedupes when done.\nconst MAX_RETRIES = 6;          // waits 2, 4, 8, 16, 32, 64 s (+ jitter)\nconst MAX_PAGES = 500;\nconst s = $('Build Google Request').first().json;\nconst r = $input.first().json || {};\nconst { http, ...state } = s;\nconst status = typeof r.statusCode === 'number' ? r.statusCode : null;\nlet body = r.body;\nif (typeof body === 'string') { try { body = JSON.parse(body); } catch (e) { /* keep text */ } }\nconst errText = (b) => (b && b.error && (b.error.message || b.error.status)) ||\n  (typeof b === 'string' ? b.slice(0, 300) : JSON.stringify(b === undefined ? null : b).slice(0, 300));\n\nif (status === null || [429, 500, 502, 503, 504].includes(status)) {\n  const attempt = (state.attempt || 0) + 1;\n  const msg = status === null\n    ? `Network error: ${(r.error && (r.error.message || r.error)) || r.message || 'no response'}`\n    : `HTTP ${status}: ${errText(body)}`;\n  if (attempt > MAX_RETRIES) {\n    return [{ json: { ...state, rows: [], next: 'failed', error: `${msg} (gave up after ${MAX_RETRIES} retries)` } }];\n  }\n  const wait = Math.min(2 ** attempt, 64) + Math.round(Math.random() * 1000) / 1000;\n  return [{ json: { ...state, attempt, next: 'retry', wait_seconds: wait, last_error: msg } }];\n}\nif (status !== 200) {\n  return [{ json: { ...state, rows: [], next: 'failed', error: `HTTP ${status}: ${errText(body)}` } }];\n}\n\nconst rows = state.rows.slice();\nconst flags = { ...state.flags };\nlet more = false;\n\nif (state.source === 'ga4') {\n  const md = body.metadata || {};\n  if (md.dataLossFromOtherRow) flags.other_row = true;\n  if (md.subjectToThresholding) flags.thresholded = true;\n  if (Array.isArray(md.samplingMetadatas) && md.samplingMetadatas.length) flags.sampled = md.samplingMetadatas;\n  const day = state.period_kind === 'day';\n  const off = day ? 1 : 0;\n  const list = body.rows || [];\n  for (const row of list) {\n    const d = (row.dimensionValues || []).map((v) => v.value);\n    const m = (row.metricValues || []).map((v) => Number(v.value) || 0);\n    const ps = day ? `${d[0].slice(0, 4)}-${d[0].slice(4, 6)}-${d[0].slice(6, 8)}` : state.period_start;\n    const pe = day ? ps : state.period_end;\n    const b = { period_start: ps, is_partial: pe > state.partial_cutoff };\n    if (state.report === 'ga4_channel_page') {\n      rows.push({ ...b, channel_group: d[off], landing_page: d[off + 1], sessions: m[0], engaged_sessions: m[1],\n        total_users: m[2], new_users: m[3], key_events: m[4], purchase_revenue: m[5] });\n    } else {\n      rows.push({ ...b, session_source: d[off], sessions: m[0], engaged_sessions: m[1], total_users: m[2],\n        engagement_rate: m[3], avg_engagement: m[0] ? m[4] / m[0] : 0, event_count: m[5], key_events: m[6],\n        session_key_event_rate: m[7], total_revenue: m[8] });\n    }\n  }\n  const got = (state.offset || 0) + list.length;\n  more = list.length > 0 && got < (Number(body.rowCount) || 0);\n  state.offset = got;\n} else if (state.source === 'gsc') {\n  if (body.metadata && body.metadata.firstIncompleteDate) flags.first_incomplete_date = body.metadata.firstIncompleteDate;\n  const day = state.period_kind === 'day';\n  const off = day ? 1 : 0;\n  const list = body.rows || [];\n  for (const row of list) {\n    const k = row.keys || [];\n    const ps = day ? k[0] : state.period_start;\n    const pe = day ? ps : state.period_end;\n    const b = { period_start: ps, is_partial: pe > state.partial_cutoff, clicks: row.clicks || 0,\n      impressions: row.impressions || 0, ctr: row.ctr || 0, position: row.position || 0 };\n    if (state.report === 'gsc_query_page') {\n      rows.push({ ...b, query: k[off], page: k[off + 1], device: k[off + 2], country: k[off + 3] });\n    } else {\n      rows.push(b);\n    }\n  }\n  more = list.length === 25000;\n  state.offset = (state.offset || 0) + list.length;\n} else if (state.source === 'gmc') {\n  for (const res of body.results || []) {\n    const p = res.productView || {};\n    if (!p.id) continue;\n    rows.push({ product_id: p.id, offer_id: p.offerId ?? null, title: p.title ?? null,\n      status: p.aggregatedReportingContextStatus ?? null, item_issues: p.itemIssues ?? [] });\n  }\n  more = !!body.nextPageToken;\n  state.page_token = body.nextPageToken || null;\n}\n\nstate.pages = (state.pages || 0) + 1;\nstate.attempt = 0;\nif (more && state.pages < MAX_PAGES) {\n  return [{ json: { ...state, rows, flags, next: 'page' } }];\n}\n\n// Done: dedupe on the primary-key columns so one statement never updates a row twice.\nconst keyOf = {\n  ga4_channel_page: (x) => [x.period_start, x.channel_group, x.landing_page],\n  ga4_source: (x) => [x.period_start, x.session_source],\n  gsc_query_page: (x) => [x.period_start, x.query, x.page, x.device, x.country],\n  gsc_totals: (x) => [x.period_start],\n  gmc: (x) => [x.product_id]\n}[state.report];\nconst byKey = new Map();\nfor (const x of rows) byKey.set(JSON.stringify(keyOf(x)), x);\nconst final = [...byKey.values()];\n\nconst notes = [...(state.notes || [])];\nif (flags.other_row) notes.push('GA4 grouped some rows into \"(other)\" (high-cardinality report)');\nif (flags.thresholded) notes.push('GA4 applied data thresholding');\nif (flags.sampled) notes.push('GA4 sampled this report: ' + JSON.stringify(flags.sampled));\nif (flags.first_incomplete_date) notes.push(`GSC data from ${flags.first_incomplete_date} on is still incomplete`);\nif (more) notes.push(`Stopped after ${MAX_PAGES} pages`);\n\nreturn [{ json: { ...state, rows: final, row_count: final.length, flags, notes, next: 'write' } }];\n"
+      }
+    },
+    {
+      "id": "5eeae1e3-9cc9-533e-9320-ba99f7d1c722",
+      "name": "Next Google Step",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        2220,
+        300
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "46812dff-6c42-5b7b-8549-34ed7750be5a",
+                    "leftValue": "={{ $json.next }}",
+                    "rightValue": "page",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "page"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "571c5848-e736-54fe-a87b-cc484c1bcbbb",
+                    "leftValue": "={{ $json.next }}",
+                    "rightValue": "retry",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "retry"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "f855aa2b-b53e-5146-af62-3b083835b5a9",
+                    "leftValue": "={{ $json.next }}",
+                    "rightValue": "write",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "write"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "dd25666a-5037-5c2f-81d2-7f72aead3fa7",
+                    "leftValue": "={{ $json.next }}",
+                    "rightValue": "failed",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "failed"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "30e312d5-4c50-5d8f-8e40-6c10fbf1e968",
+      "name": "Backoff Wait",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        2000,
+        80
+      ],
+      "parameters": {
+        "resume": "timeInterval",
+        "amount": "={{ $json.wait_seconds }}",
+        "unit": "seconds"
+      },
+      "webhookId": "312ab894-58ed-5cd6-be59-0b4dff586c25"
+    },
+    {
+      "id": "f839b32d-a101-538d-a3d6-eca8c8e236a3",
+      "name": "Route Write",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        2460,
+        300
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "b7d31175-747b-5787-85d3-01fee8a04bdc",
+                    "leftValue": "={{ $json.report }}",
+                    "rightValue": "ga4_channel_page",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "ga4_channel_page"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "25b0f80f-9be9-501d-ac5b-e7e74bb0eaa7",
+                    "leftValue": "={{ $json.report }}",
+                    "rightValue": "ga4_source",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "ga4_source"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "1662216b-ece0-5d64-acb2-3ad742a34a33",
+                    "leftValue": "={{ $json.report }}",
+                    "rightValue": "gsc_query_page",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "gsc_query_page"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "c7ae794c-1c3f-503d-bf20-ce1afab6020d",
+                    "leftValue": "={{ $json.report }}",
+                    "rightValue": "gsc_totals",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "gsc_totals"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "e6de51fd-e54b-5dd3-94c0-5fc634d78f32",
+                    "leftValue": "={{ $json.report }}",
+                    "rightValue": "gmc",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "gmc"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "45e7f3b6-c731-5db3-ab2c-a17edfc45883",
+      "name": "Upsert ga4_by_channel_page",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2720,
+        60
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO ga4_by_channel_page (\n  client_id, property_id, period_kind, period_start, channel_group, landing_page,\n  sessions, engaged_sessions, total_users, new_users, key_events, purchase_revenue, is_partial, run_id, loaded_at)\nSELECT $2, $3, $4, r.period_start, r.channel_group, r.landing_page,\n       r.sessions, r.engaged_sessions, r.total_users, r.new_users, r.key_events, r.purchase_revenue, r.is_partial, $5, now()\nFROM jsonb_to_recordset($1::jsonb) AS r(\n  period_start date, channel_group text, landing_page text, sessions bigint, engaged_sessions bigint,\n  total_users bigint, new_users bigint, key_events numeric, purchase_revenue numeric, is_partial boolean)\nON CONFLICT (client_id, period_kind, period_start, channel_group, landing_page_hash) DO UPDATE SET\n  property_id = EXCLUDED.property_id, landing_page = EXCLUDED.landing_page, sessions = EXCLUDED.sessions,\n  engaged_sessions = EXCLUDED.engaged_sessions, total_users = EXCLUDED.total_users, new_users = EXCLUDED.new_users,\n  key_events = EXCLUDED.key_events, purchase_revenue = EXCLUDED.purchase_revenue, is_partial = EXCLUDED.is_partial,\n  run_id = EXCLUDED.run_id, loaded_at = now();",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.rows), Number($json.client_id), $json.property, $json.period_kind, Number($json.run_id) ] }}",
+          "queryBatching": "transaction"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_N8N_SYNC_CREDENTIAL_ID",
+          "name": "Postgres (n8n_sync)"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "6f1e805e-488b-560d-8762-73487b024bab",
+      "name": "Upsert ga4_by_source",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2720,
+        220
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO ga4_by_source (\n  client_id, property_id, period_kind, period_start, session_source, sessions, engaged_sessions, total_users,\n  engagement_rate, avg_engagement, event_count, key_events, session_key_event_rate, total_revenue, is_partial, run_id, loaded_at)\nSELECT $2, $3, $4, r.period_start, r.session_source, r.sessions, r.engaged_sessions, r.total_users,\n       r.engagement_rate, r.avg_engagement, r.event_count, r.key_events, r.session_key_event_rate, r.total_revenue,\n       r.is_partial, $5, now()\nFROM jsonb_to_recordset($1::jsonb) AS r(\n  period_start date, session_source text, sessions bigint, engaged_sessions bigint, total_users bigint,\n  engagement_rate numeric, avg_engagement numeric, event_count bigint, key_events numeric,\n  session_key_event_rate numeric, total_revenue numeric, is_partial boolean)\nON CONFLICT (client_id, period_kind, period_start, session_source) DO UPDATE SET\n  property_id = EXCLUDED.property_id, sessions = EXCLUDED.sessions, engaged_sessions = EXCLUDED.engaged_sessions,\n  total_users = EXCLUDED.total_users, engagement_rate = EXCLUDED.engagement_rate,\n  avg_engagement = EXCLUDED.avg_engagement, event_count = EXCLUDED.event_count, key_events = EXCLUDED.key_events,\n  session_key_event_rate = EXCLUDED.session_key_event_rate, total_revenue = EXCLUDED.total_revenue,\n  is_partial = EXCLUDED.is_partial, run_id = EXCLUDED.run_id, loaded_at = now();",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.rows), Number($json.client_id), $json.property, $json.period_kind, Number($json.run_id) ] }}",
+          "queryBatching": "transaction"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_N8N_SYNC_CREDENTIAL_ID",
+          "name": "Postgres (n8n_sync)"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "99c106ef-bd31-5808-a7a5-84b721a5c131",
+      "name": "Upsert gsc_by_query_page",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2720,
+        380
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO gsc_by_query_page (\n  client_id, site_url, period_kind, period_start, search_type, query, page, device, country,\n  clicks, impressions, ctr, position, is_partial, run_id, loaded_at)\nSELECT $2, $3, $4, r.period_start, $5, r.query, r.page, r.device, r.country,\n       r.clicks, r.impressions, r.ctr, r.position, r.is_partial, $6, now()\nFROM jsonb_to_recordset($1::jsonb) AS r(\n  period_start date, query text, page text, device text, country text,\n  clicks bigint, impressions bigint, ctr double precision, position double precision, is_partial boolean)\nON CONFLICT (client_id, period_kind, period_start, search_type, row_hash) DO UPDATE SET\n  site_url = EXCLUDED.site_url, query = EXCLUDED.query, page = EXCLUDED.page, device = EXCLUDED.device,\n  country = EXCLUDED.country, clicks = EXCLUDED.clicks, impressions = EXCLUDED.impressions, ctr = EXCLUDED.ctr,\n  position = EXCLUDED.position, is_partial = EXCLUDED.is_partial, run_id = EXCLUDED.run_id, loaded_at = now();",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.rows), Number($json.client_id), $json.site, $json.period_kind, $json.search_type, Number($json.run_id) ] }}",
+          "queryBatching": "transaction"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_N8N_SYNC_CREDENTIAL_ID",
+          "name": "Postgres (n8n_sync)"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "a6cef34d-8bb8-53ae-8924-e8c154c3d495",
+      "name": "Upsert gsc_totals",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2720,
+        540
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO gsc_totals (\n  client_id, site_url, period_kind, period_start, search_type, clicks, impressions, ctr, position, is_partial, run_id, loaded_at)\nSELECT $2, $3, $4, r.period_start, $5, r.clicks, r.impressions, r.ctr, r.position, r.is_partial, $6, now()\nFROM jsonb_to_recordset($1::jsonb) AS r(\n  period_start date, clicks bigint, impressions bigint, ctr double precision, position double precision, is_partial boolean)\nON CONFLICT (client_id, period_kind, period_start, search_type) DO UPDATE SET\n  site_url = EXCLUDED.site_url, clicks = EXCLUDED.clicks, impressions = EXCLUDED.impressions, ctr = EXCLUDED.ctr,\n  position = EXCLUDED.position, is_partial = EXCLUDED.is_partial, run_id = EXCLUDED.run_id, loaded_at = now();",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.rows), Number($json.client_id), $json.site, $json.period_kind, $json.search_type, Number($json.run_id) ] }}",
+          "queryBatching": "transaction"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_N8N_SYNC_CREDENTIAL_ID",
+          "name": "Postgres (n8n_sync)"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "cadc1c56-3433-562f-a909-56fe4f22588f",
+      "name": "Replace GMC Snapshot",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2720,
+        700
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "DELETE FROM gmc_disapproved_products WHERE client_id = $2 AND snapshot_date = $3::date;\nINSERT INTO gmc_disapproved_products (\n  client_id, account_id, snapshot_date, product_id, offer_id, title, status, item_issues, run_id, loaded_at)\nSELECT $2, $4, $3::date, r.product_id, r.offer_id, r.title, r.status, r.item_issues, $5, now()\nFROM jsonb_to_recordset($1::jsonb) AS r(product_id text, offer_id text, title text, status text, item_issues jsonb)\nON CONFLICT (client_id, snapshot_date, product_id) DO UPDATE SET\n  account_id = EXCLUDED.account_id, offer_id = EXCLUDED.offer_id, title = EXCLUDED.title, status = EXCLUDED.status,\n  item_issues = EXCLUDED.item_issues, run_id = EXCLUDED.run_id, loaded_at = now();",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.rows), Number($json.client_id), $json.snapshot_date, $json.account, Number($json.run_id) ] }}",
+          "queryBatching": "transaction"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_N8N_SYNC_CREDENTIAL_ID",
+          "name": "Postgres (n8n_sync)"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "856cfcc8-7d29-5bbc-a2b2-f6f1fd3f3a6f",
+      "name": "Write OK",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2980,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const s = $('Handle Google Response').first().json;\nreturn [{ json: { job_result: true, source: s.source, report: s.report, period_kind: s.period_kind, from: s.from, to: s.to, mode: s.mode, status: 'success', rows: s.row_count, error: null, notes: s.notes || [] } }];\n"
+      }
+    },
+    {
+      "id": "e62b72d8-abb1-549c-8729-b1d3ba33bd90",
+      "name": "Write Failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2980,
+        520
+      ],
+      "parameters": {
+        "jsCode": "const s = $('Handle Google Response').first().json;\nconst e = $input.first().json.error;\nconst msg = typeof e === 'string' ? e : (e && (e.message || e.description)) || JSON.stringify(e);\nreturn [{ json: { job_result: true, source: s.source, report: s.report, period_kind: s.period_kind, from: s.from, to: s.to, mode: s.mode, status: 'failed', rows: 0, error: 'Database write failed: ' + String(msg).slice(0, 800), notes: s.notes || [] } }];\n"
+      }
+    },
+    {
+      "id": "47f77a2c-8f5d-5131-b778-b10686f56770",
+      "name": "Pull Failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2460,
+        620
+      ],
+      "parameters": {
+        "jsCode": "const s = $input.first().json;\n// Permission / not-found errors won't fix themselves within this run: skip this source's remaining periods.\nif (/^HTTP (401|403|404)\\b/.test(s.error || '')) {\n  const sd = $getWorkflowStaticData('global');\n  if (sd.breakerRun !== $execution.id) { sd.breakerRun = $execution.id; sd.blocked = {}; }\n  sd.blocked[s.source] = s.error;\n}\nreturn [{ json: { job_result: true, source: s.source, report: s.report, period_kind: s.period_kind, from: s.from, to: s.to, mode: s.mode, status: 'failed', rows: 0, error: s.error, notes: s.notes || [] } }];\n"
+      }
+    },
+    {
+      "id": "25c1bfc6-31d8-57c4-8000-5221a52fd161",
+      "name": "Shopify Job Context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1560,
+        760
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: $input.first().json }];\n"
+      }
+    },
+    {
+      "id": "195bc909-5c4b-5a1e-a146-a000dc00aedc",
+      "name": "Shopify Orders Sync",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.1,
+      "position": [
+        1780,
+        760
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_SHOPIFY_ORDERS_WORKFLOW_ID",
+          "mode": "list",
+          "cachedResultName": "Multi-Client Analytics Sync - Shopify Orders"
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "eb6d64c6-e70f-54fd-ad12-80a10f640ca0",
+      "name": "Shopify Job Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2000,
+        700
+      ],
+      "parameters": {
+        "jsCode": "const s = $('Shopify Job Context').first().json;\nconst r = $input.first().json || {};\nif (r.job_result) return [{ json: r }];\nreturn [{ json: { job_result: true, source: 'shopify', report: 'shopify', period_kind: 'day', from: s.from, to: s.to,\n  mode: s.mode, status: 'failed', rows: 0, error: 'Shopify sub-workflow returned no result', notes: [] } }];\n"
+      }
+    },
+    {
+      "id": "d828db00-f57d-5943-bc93-cd1f892eb98e",
+      "name": "Shopify Job Failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2000,
+        860
+      ],
+      "parameters": {
+        "jsCode": "const s = $('Shopify Job Context').first().json;\nconst e = $input.first().json.error;\nconst msg = typeof e === 'string' ? e : (e && (e.message || e.description)) || JSON.stringify(e);\nreturn [{ json: { job_result: true, source: 'shopify', report: 'shopify', period_kind: 'day', from: s.from, to: s.to,\n  mode: s.mode, status: 'failed', rows: 0, error: String(msg).slice(0, 1000), notes: [] } }];\n"
+      }
+    },
+    {
+      "id": "1b0474eb-54cb-5b07-8584-5dd9e21a2896",
+      "name": "No-op Job",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1560,
+        960
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: $input.first().json }];\n"
+      }
+    },
+    {
+      "id": "e9133c1a-96d5-5c48-bc0f-5c454bf50f71",
+      "name": "Build Client Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        160
+      ],
+      "parameters": {
+        "jsCode": "// Rolls the job results up into pipeline_runs.results:\n// {\"<source>\": {\"<day|week|month>\": {status, rows, from, to, error, notes, jobs}}}\nconst ctx = $('When Called by Parent').first().json;\nconst jobs = $input.all().map((i) => i.json).filter((j) => j.job_result);\nconst results = {};\nlet ok = 0, failed = 0;\nconst groups = {};\nfor (const j of jobs) {\n  if (j.status === 'skipped') { results[j.source] = { status: 'skipped', reason: j.error }; continue; }\n  if (j.status === 'nothing') continue;\n  if (j.status === 'success') ok++; else failed++;\n  const key = j.source + '|' + j.period_kind;\n  const g = groups[key] || (groups[key] = { source: j.source, kind: j.period_kind, ok: 0, failed: 0, rows: 0,\n    from: null, to: null, errors: new Map(), notes: new Set(), modes: new Set() });\n  if (j.status === 'success') g.ok++; else g.failed++;\n  g.rows += Number(j.rows) || 0;\n  if (j.from && (!g.from || j.from < g.from)) g.from = j.from;\n  if (j.to && (!g.to || j.to > g.to)) g.to = j.to;\n  if (j.error) {\n    const e = g.errors.get(j.error) || { n: 0, from: j.from, to: j.to };\n    e.n++; if (j.from < e.from) e.from = j.from; if (j.to > e.to) e.to = j.to;\n    g.errors.set(j.error, e);\n  }\n  for (const n of j.notes || []) g.notes.add(n);\n  if (j.mode) g.modes.add(j.mode);\n}\nfor (const g of Object.values(groups)) {\n  results[g.source] = results[g.source] || {};\n  const errs = [...g.errors].map(([msg, e]) => e.n === 1 ? `${msg} [${e.from}..${e.to}]` : `${msg} [${e.n} jobs, ${e.from}..${e.to}]`);\n  results[g.source][g.kind] = {\n    status: g.failed === 0 ? 'success' : g.ok === 0 ? 'failed' : 'partial',\n    rows: g.rows, from: g.from, to: g.to,\n    error: errs.length ? errs.join(' | ').slice(0, 2000) : null,\n    notes: [...g.notes], jobs: g.ok + g.failed, mode: [...g.modes].join(',')\n  };\n}\nconst status = ok + failed === 0 ? 'nothing_to_do' : failed === 0 ? 'success' : ok === 0 ? 'failed' : 'partial';\nreturn [{ json: { client_id: ctx.client_id, status, results, started_at: ctx.client_started_at, finished_at: new Date().toISOString() } }];\n"
+      }
+    }
+  ],
+  "connections": {
+    "When Called by Parent": {
+      "main": [
+        [
+          {
+            "node": "Load Sync State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Sync State": {
+      "main": [
+        [
+          {
+            "node": "IF: GA4 Needed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: GA4 Needed": {
+      "main": [
+        [
+          {
+            "node": "GA4: Get Property Timezone",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Plan Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GA4: Get Property Timezone": {
+      "main": [
+        [
+          {
+            "node": "Plan Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Plan Jobs": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop Over Jobs": {
+      "main": [
+        [
+          {
+            "node": "Build Client Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip If Source Blocked",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Skip If Source Blocked": {
+      "main": [
+        [
+          {
+            "node": "Route Job",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Job": {
+      "main": [
+        [
+          {
+            "node": "Build Google Request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Shopify Job Context",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No-op Job",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Google Request": {
+      "main": [
+        [
+          {
+            "node": "Google API Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google API Request": {
+      "main": [
+        [
+          {
+            "node": "Handle Google Response",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Handle Google Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Handle Google Response": {
+      "main": [
+        [
+          {
+            "node": "Next Google Step",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Next Google Step": {
+      "main": [
+        [
+          {
+            "node": "Build Google Request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Backoff Wait",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Route Write",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Pull Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Backoff Wait": {
+      "main": [
+        [
+          {
+            "node": "Build Google Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Write": {
+      "main": [
+        [
+          {
+            "node": "Upsert ga4_by_channel_page",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Upsert ga4_by_source",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Upsert gsc_by_query_page",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Upsert gsc_totals",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Replace GMC Snapshot",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert ga4_by_channel_page": {
+      "main": [
+        [
+          {
+            "node": "Write OK",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Write Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert ga4_by_source": {
+      "main": [
+        [
+          {
+            "node": "Write OK",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Write Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert gsc_by_query_page": {
+      "main": [
+        [
+          {
+            "node": "Write OK",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Write Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert gsc_totals": {
+      "main": [
+        [
+          {
+            "node": "Write OK",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Write Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Replace GMC Snapshot": {
+      "main": [
+        [
+          {
+            "node": "Write OK",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Write Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shopify Job Context": {
+      "main": [
+        [
+          {
+            "node": "Shopify Orders Sync",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shopify Orders Sync": {
+      "main": [
+        [
+          {
+            "node": "Shopify Job Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Shopify Job Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write OK": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write Failed": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pull Failed": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shopify Job Result": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shopify Job Failed": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "No-op Job": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all"
+  },
+  "pinData": {}
+}

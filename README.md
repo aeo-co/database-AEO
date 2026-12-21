@@ -86,6 +86,7 @@ Analytics Sync" workflow, which writes straight to Postgres, as daily,
 weekly and monthly reports. Weeks are Monday-Sunday, months are calendar
 months. They sit alongside the file-based tables, which keep that history
 and its caveats.
+The n8n workflows, their setup guide and the SQL that goes with them are in `n8n/analytics-sync/`.
 
 GA4 and GSC store a row per `period_kind` (`day` / `week` / `month`),
 each pulled for that exact range, because users, top-N lists and GSC's

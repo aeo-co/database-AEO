@@ -1,0 +1,554 @@
+{
+  "name": "Multi-Client Analytics Sync",
+  "nodes": [
+    {
+      "id": "d7731c98-73c5-5f8b-b70b-7b8b142b820e",
+      "name": "Schedule: Daily 06:00 UTC",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 6,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "c607c15a-5d06-517d-abec-3367286e94ce",
+      "name": "Scheduled Run Options",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        200
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: { trigger: 'schedule', options: { client_slug: '', source: '', period_kind: '', date_from: '', date_to: '' } } }];\n"
+      }
+    },
+    {
+      "id": "efc5c4e6-44d0-5d13-a66e-54acfc7f108e",
+      "name": "Manual: Backfill / Re-run",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        420
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "9e60ecc8-ed08-5580-aa6b-02a091b57a45",
+      "name": "Run Options (edit before running)",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        420
+      ],
+      "parameters": {
+        "mode": "manual",
+        "assignments": {
+          "assignments": [
+            {
+              "id": "opt-slug",
+              "name": "client_slug",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "opt-source",
+              "name": "source",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "opt-kind",
+              "name": "period_kind",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "opt-from",
+              "name": "date_from",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "opt-to",
+              "name": "date_to",
+              "value": "",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "notes": "Leave a field empty for 'all'. client_slug: one client. source: ga4 | gsc | gmc | shopify. period_kind: day | week | month. date_from/date_to: YYYY-MM-DD (both or neither). With dates, the run pulls every day in the range plus every whole week (Mon-Sun) and whole month inside it.",
+      "notesInFlow": true
+    },
+    {
+      "id": "b8036106-e130-52a5-ba54-587bebad4a0a",
+      "name": "Validate Options",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const j = $input.first().json;\nconst o = j.options || j;\nconst clean = (v) => (v === undefined || v === null ? '' : String(v).trim());\nconst opt = {\n  client_slug: clean(o.client_slug), source: clean(o.source).toLowerCase(),\n  period_kind: clean(o.period_kind).toLowerCase(), date_from: clean(o.date_from), date_to: clean(o.date_to)\n};\nif (!['', 'ga4', 'gsc', 'gmc', 'shopify'].includes(opt.source)) throw new Error(`source must be ga4, gsc, gmc, shopify or empty (got \"${opt.source}\")`);\nif (!['', 'day', 'week', 'month'].includes(opt.period_kind)) throw new Error(`period_kind must be day, week, month or empty (got \"${opt.period_kind}\")`);\nconst isDate = (s) => /^\\d{4}-\\d{2}-\\d{2}$/.test(s) && DateTime.fromISO(s).isValid;\nif (!!opt.date_from !== !!opt.date_to) throw new Error('Give both date_from and date_to, or neither');\nif (opt.date_from && (!isDate(opt.date_from) || !isDate(opt.date_to))) throw new Error('Dates must be YYYY-MM-DD');\nif (opt.date_from && opt.date_from > opt.date_to) throw new Error('date_from is after date_to');\nreturn [{ json: { trigger: j.trigger || 'manual', options: opt, run_id: String($execution.id), run_started_at: new Date().toISOString() } }];\n"
+      }
+    },
+    {
+      "id": "a8012089-e9fa-5698-b252-b0663ef3c9ea",
+      "name": "Load Clients",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        660,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT c.id AS client_id, c.slug, s.*, to_char(s.backfill_from, 'YYYY-MM-DD') AS backfill_from_text\nFROM client_sync_config s\nJOIN clients c ON c.id = s.client_id\nWHERE s.is_active\n  AND ($1 = '' OR c.slug = $1)\nORDER BY c.id;",
+        "options": {
+          "queryReplacement": "={{ [ $json.options.client_slug ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_N8N_SYNC_CREDENTIAL_ID",
+          "name": "Postgres (n8n_sync)"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "98abfe25-edbe-51aa-8644-6b0dd5d890a9",
+      "name": "Attach Run Info",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const run = $('Validate Options').first().json;\nconst clients = $input.all().map((i) => i.json).filter((x) => x.client_id !== undefined && x.client_id !== null);\nif (run.options.client_slug && !clients.length) {\n  throw new Error(`No active client_sync_config row for slug \"${run.options.client_slug}\". Nothing was synced.`);\n}\nreturn clients.map((x) => ({ json: { ...x, options: run.options, run_id: run.run_id, trigger: run.trigger } }));\n"
+      }
+    },
+    {
+      "id": "57388623-784d-514b-8202-a359c9ae7754",
+      "name": "Loop Over Clients",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        1100,
+        300
+      ],
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      }
+    },
+    {
+      "id": "9a42af96-a9c1-54dc-96ae-8eb3f34dfafc",
+      "name": "Client Context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        420
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: { ...$input.first().json, client_started_at: new Date().toISOString() } }];\n"
+      }
+    },
+    {
+      "id": "1f5a5605-baf6-556a-bc91-72fd7b06fd4f",
+      "name": "Sync One Client",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.1,
+      "position": [
+        1540,
+        420
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_CLIENT_SYNC_WORKFLOW_ID",
+          "mode": "list",
+          "cachedResultName": "Multi-Client Analytics Sync - Client"
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "2db3f0ad-2d3b-5af1-984d-14b246f827d4",
+      "name": "Client Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        340
+      ],
+      "parameters": {
+        "jsCode": "const c = $('Client Context').first().json;\nconst r = $input.first().json || {};\nconst ok = ['success', 'partial', 'failed', 'nothing_to_do'].includes(r.status);\nreturn [{ json: {\n  run_id: c.run_id, client_id: c.client_id, slug: c.slug,\n  status: ok ? r.status : 'failed',\n  started_at: r.started_at || c.client_started_at, finished_at: r.finished_at || new Date().toISOString(),\n  results: ok ? r.results : { workflow: { status: 'failed', error: 'Client sub-workflow returned no result' } }\n} }];\n"
+      }
+    },
+    {
+      "id": "58506fb2-ff90-59f1-865d-4673df30e51c",
+      "name": "Client Crashed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        520
+      ],
+      "parameters": {
+        "jsCode": "const c = $('Client Context').first().json;\nconst e = $input.first().json.error;\nconst msg = typeof e === 'string' ? e : (e && (e.message || e.description)) || JSON.stringify(e);\nreturn [{ json: { run_id: c.run_id, client_id: c.client_id, slug: c.slug, status: 'failed',\n  started_at: c.client_started_at, finished_at: new Date().toISOString(),\n  results: { workflow: { status: 'failed', error: String(msg).slice(0, 2000) } } } }];\n"
+      }
+    },
+    {
+      "id": "cbc3b020-8613-5551-b05a-ea77a8cf4556",
+      "name": "Upsert pipeline_runs",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2200,
+        420
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO pipeline_runs (run_id, client_id, status, started_at, finished_at, results)\nVALUES ($1, $2, $3, $4::timestamptz, $5::timestamptz, $6::jsonb)\nON CONFLICT (run_id, client_id) DO UPDATE SET\n  status = EXCLUDED.status, started_at = EXCLUDED.started_at,\n  finished_at = EXCLUDED.finished_at, results = EXCLUDED.results;",
+        "options": {
+          "queryReplacement": "={{ [ Number($json.run_id), Number($json.client_id), $json.status, $json.started_at, $json.finished_at, JSON.stringify($json.results) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_N8N_SYNC_CREDENTIAL_ID",
+          "name": "Postgres (n8n_sync)"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "446aba19-82c7-51ff-967d-3ce10e4e0f16",
+      "name": "Run Record",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        420
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: $input.first().json }];\n"
+      }
+    },
+    {
+      "id": "f065a810-b77e-5f92-97f2-e2851f7b06a4",
+      "name": "Next Client",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        420
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: $('Run Record').first().json }];\n"
+      }
+    },
+    {
+      "id": "02c3b5d5-971e-5643-aab8-dc12327553d3",
+      "name": "Run Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        160
+      ],
+      "parameters": {
+        "jsCode": "const runs = $input.all().map((i) => i.json).filter((r) => r.client_id !== undefined);\nconst list = (s) => runs.filter((r) => r.status === s).map((r) => r.slug);\nconst warnings = [];\nfor (const r of runs) for (const [src, kinds] of Object.entries(r.results || {}))\n  for (const v of Object.values(kinds || {})) for (const n of (v && v.notes) || [])\n    if (/read_all_orders|thresholding|sampled|\\(other\\)/.test(n)) warnings.push(`${r.slug}/${src}: ${n}`);\nreturn [{ json: {\n  run_id: String($execution.id), clients: runs.length,\n  success: list('success'), partial: list('partial'), failed: list('failed'), nothing_to_do: list('nothing_to_do'),\n  warnings: [...new Set(warnings)], has_problems: list('partial').length + list('failed').length > 0\n} }];\n"
+      }
+    },
+    {
+      "id": "aca55429-bc18-5116-913b-8e13a68baca5",
+      "name": "IF: Any Problems",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1540,
+        160
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "aa6072ba-6b3f-5b52-9c1a-b154ba2618de",
+              "leftValue": "={{ $json.has_problems }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "e61bda28-7bbb-5bc9-9f8f-3adcb12abf7f",
+      "name": "Fail Run (alerts via Error Workflow)",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        1760,
+        100
+      ],
+      "parameters": {
+        "errorType": "errorMessage",
+        "errorMessage": "=Analytics sync: partial = {{ $json.partial.join(', ') || 'none' }}; failed = {{ $json.failed.join(', ') || 'none' }}. See pipeline_runs where run_id = {{ $json.run_id }}."
+      }
+    }
+  ],
+  "connections": {
+    "Schedule: Daily 06:00 UTC": {
+      "main": [
+        [
+          {
+            "node": "Scheduled Run Options",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Scheduled Run Options": {
+      "main": [
+        [
+          {
+            "node": "Validate Options",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual: Backfill / Re-run": {
+      "main": [
+        [
+          {
+            "node": "Run Options (edit before running)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Options (edit before running)": {
+      "main": [
+        [
+          {
+            "node": "Validate Options",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Options": {
+      "main": [
+        [
+          {
+            "node": "Load Clients",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Clients": {
+      "main": [
+        [
+          {
+            "node": "Attach Run Info",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach Run Info": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Clients",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop Over Clients": {
+      "main": [
+        [
+          {
+            "node": "Run Summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Client Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Client Context": {
+      "main": [
+        [
+          {
+            "node": "Sync One Client",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sync One Client": {
+      "main": [
+        [
+          {
+            "node": "Client Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Client Crashed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Client Result": {
+      "main": [
+        [
+          {
+            "node": "Run Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Client Crashed": {
+      "main": [
+        [
+          {
+            "node": "Run Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Record": {
+      "main": [
+        [
+          {
+            "node": "Upsert pipeline_runs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert pipeline_runs": {
+      "main": [
+        [
+          {
+            "node": "Next Client",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Next Client": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Clients",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Summary": {
+      "main": [
+        [
+          {
+            "node": "IF: Any Problems",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: Any Problems": {
+      "main": [
+        [
+          {
+            "node": "Fail Run (alerts via Error Workflow)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": true
+  },
+  "pinData": {}
+}
