@@ -27,8 +27,10 @@ The loop, once a week (deploy/research-*.timer):
             4. analyze: analyze_comments.py on every client's unanalyzed
                comments (v2 prompt; old rows are never touched).
             5. questions: rebuild the client-ready question list
-               (client_questions.py) for every client that got newly
-               analyzed comments since its last list.
+               (client_questions.py) for a client once it has
+               REBUILD_MIN_NEW (100) new questions since its last list, or
+               its list is older than REBUILD_MAX_DAYS (30) and anything
+               new came in (--force-lists: any new question).
 
 Payload sent to n8n, one POST per URL:
     {"queue_id": 12, "client": "groove-life", "client_name": "Groove Life",
@@ -53,7 +55,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 from dotenv import load_dotenv
@@ -66,6 +68,8 @@ N8N_WEBHOOK = os.getenv("N8N_RESEARCH_WEBHOOK", "")
 MAX_ATTEMPTS = 3
 SENT_TIMEOUT_H = 24          # a sent URL not stored after this long is retried
 MIN_QUESTIONS = 20           # fewer analyzed questions than this: no list built
+REBUILD_MIN_NEW = 100        # rebuild a client's list once this many new questions came in...
+REBUILD_MAX_DAYS = 30        # ...or its list is older than this and anything new arrived
 LOCK_KEY = 72_513_001        # pg advisory lock id for this pipeline
 
 # Pull a thread / video id out of a cited URL. Channel, playlist and wiki
@@ -148,19 +152,23 @@ def discover(cur, client_id=None):
     return added
 
 
-def send(cur, conn, client_id=None, limit=None, dry_run=False, delay=1.0, platform=None):
+def send(cur, conn, client_id=None, limit=None, dry_run=False, delay=10.0, platform=None,
+         queue_ids=None):
     """POST pending URLs to the n8n comment downloader, most-cited first."""
     cur.execute(
         """
         SELECT q.id, q.platform, q.external_id, q.url, q.attempts, c.slug, c.name
           FROM research_url_queue q JOIN clients c ON c.id = q.client_id
-         WHERE q.status = 'pending' AND q.attempts < %(max)s
+         WHERE (CASE WHEN %(ids)s::int[] IS NULL
+                     THEN q.status = 'pending' AND q.attempts < %(max)s
+                     ELSE q.id = ANY(%(ids)s::int[]) END)    -- explicit re-send: any status
            AND (%(c)s::int IS NULL OR q.client_id = %(c)s)
            AND (%(p)s::text IS NULL OR q.platform = %(p)s)
          ORDER BY q.times_cited DESC, q.last_cited DESC, q.id
          LIMIT %(l)s
         """,
-        {"max": MAX_ATTEMPTS, "c": client_id, "l": limit, "p": platform},
+        {"max": MAX_ATTEMPTS, "c": client_id, "l": limit, "p": platform,
+         "ids": list(queue_ids) if queue_ids else None},
     )
     todo = cur.fetchall()
     if dry_run:
@@ -178,28 +186,35 @@ def send(cur, conn, client_id=None, limit=None, dry_run=False, delay=1.0, platfo
     for r in todo:
         payload = {"queue_id": r["id"], "client": r["slug"], "client_name": r["name"],
                    "platform": r["platform"], "url": r["url"], "external_id": r["external_id"]}
+        attempts = r["attempts"] + 1
+        # Mark it sent BEFORE posting: if the webhook only answers once the
+        # workflow is done, n8n's callback (queue-result) lands before this
+        # loop would otherwise record the send - and must not be overwritten.
+        cur.execute(
+            """UPDATE research_url_queue SET attempts = %s, status = 'sent',
+                      sent_at = now(), last_error = NULL WHERE id = %s""",
+            (attempts, r["id"]))
+        conn.commit()
         err = None
         try:
-            resp = httpx.post(N8N_WEBHOOK, json=payload, timeout=60)
+            resp = httpx.post(N8N_WEBHOOK, json=payload,
+                              timeout=httpx.Timeout(120, connect=15))
             if resp.status_code >= 300:
                 err = f"n8n HTTP {resp.status_code}: {resp.text[:200]}"
+        except httpx.ReadTimeout:
+            pass            # n8n has it and is still working: stays 'sent', the callback will report
         except httpx.HTTPError as e:
             err = f"n8n unreachable: {e}"[:300]
-        attempts = r["attempts"] + 1
         if err:
             failed += 1
             cur.execute(
-                """UPDATE research_url_queue SET attempts = %s, last_error = %s,
+                """UPDATE research_url_queue SET last_error = %s,
                           status = CASE WHEN %s >= %s THEN 'failed' ELSE 'pending' END
-                    WHERE id = %s""",
-                (attempts, err, attempts, MAX_ATTEMPTS, r["id"]))
+                    WHERE id = %s AND status = 'sent'""",
+                (err, attempts, MAX_ATTEMPTS, r["id"]))
             log(f"  send failed [{r['slug']}] {r['url']}: {err}")
         else:
             sent += 1
-            cur.execute(
-                """UPDATE research_url_queue SET attempts = %s, status = 'sent',
-                          sent_at = now(), last_error = NULL WHERE id = %s""",
-                (attempts, r["id"]))
         conn.commit()                       # progress survives a crash mid-run
         if failed >= 5 and sent == 0:
             log("send: first 5 sends all failed - stopping (is n8n up?)")
@@ -242,14 +257,20 @@ def reconcile(cur, client_id=None):
 
 # n8n's "no comments found" / "0 comments extracted" is a finished URL, not a failure.
 NO_COMMENTS_RE = re.compile(r"\b(no|0|zero)\s+comments?\b", re.I)
+# Errors a retry can never fix: comments disabled / private (403), video or
+# thread deleted (404). Failed on the first report instead of re-sent.
+PERMANENT_RE = re.compile(r"\bstatus code (403|404)\b|\b(forbidden|not found|commentsDisabled)\b", re.I)
 
 
 def record_result(queue_id, comments_saved=None, error=None):
     """n8n's callback when it has finished one URL (POST
     /api/research/queue-result). Success marks it done straight away - even
     with 0 comments, which would otherwise look like a failure and be
-    re-sent; an error re-queues it, or fails it after MAX_ATTEMPTS."""
+    re-sent; an error re-queues it, or fails it after MAX_ATTEMPTS
+    (straight away for a permanent 403/404)."""
     error = (error or "").strip() or None
+    if error and error.lower() in ("null", "none", "undefined", "false", "[]", "{}"):
+        error = None                        # n8n expressions often turn an empty value into "null"
     if error and NO_COMMENTS_RE.search(error):
         error, comments_saved = None, 0     # n8n reports an empty thread/video as an error
     with get_conn() as conn, conn.cursor() as cur:
@@ -261,7 +282,8 @@ def record_result(queue_id, comments_saved=None, error=None):
         if not q:
             raise LookupError(f"no queued URL with queue_id {queue_id}")
         if error:
-            status = "failed" if q["attempts"] >= MAX_ATTEMPTS else "pending"
+            permanent = bool(PERMANENT_RE.search(error))
+            status = "failed" if permanent or q["attempts"] >= MAX_ATTEMPTS else "pending"
             cur.execute(
                 "UPDATE research_url_queue SET status = %s, last_error = %s WHERE id = %s",
                 (status, ("n8n: " + error)[:500], queue_id))
@@ -295,25 +317,51 @@ def clients_to_analyze(cur, client_id=None):
     return cur.fetchall()
 
 
-def clients_needing_questions(cur, client_id=None):
-    """Clients with analysis rows newer than their latest question list."""
+def clients_needing_questions(cur, client_id=None, force=False):
+    """Clients whose question list is due: none yet, or at least
+    REBUILD_MIN_NEW new questions since the last list, or the last list is
+    older than REBUILD_MAX_DAYS and something new came in. A rebuild is
+    ~$0.13 of gpt-4.1, the biggest running cost - so a client with a
+    handful of new questions waits instead of rebuilding every week.
+    force: any client with anything new (process --force-lists)."""
     cur.execute(
         """
+        WITH last AS (SELECT client_id, max(run_at) AS last_list
+                        FROM client_questions GROUP BY client_id)
         SELECT c.slug, count(*) FILTER (WHERE a.is_question) AS questions,
-               max(a.analyzed_at) AS last_analyzed,
-               (SELECT max(run_at) FROM client_questions q WHERE q.client_id = c.id) AS last_list
-          FROM research_comment_analysis a JOIN clients c ON c.id = a.client_id
+               count(*) FILTER (WHERE a.is_question
+                                  AND (l.last_list IS NULL OR a.analyzed_at > l.last_list)) AS new_questions,
+               max(a.analyzed_at) AS last_analyzed, l.last_list
+          FROM research_comment_analysis a
+          JOIN clients c ON c.id = a.client_id
+          LEFT JOIN last l ON l.client_id = c.id
          WHERE (%(c)s::int IS NULL OR a.client_id = %(c)s)
-         GROUP BY c.id, c.slug
+         GROUP BY c.id, c.slug, l.last_list
         """,
         {"c": client_id},
     )
-    return [r for r in cur.fetchall()
-            if r["questions"] >= MIN_QUESTIONS
-            and (r["last_list"] is None or r["last_analyzed"] > r["last_list"])]
+    due = []
+    for r in cur.fetchall():
+        if r["questions"] < MIN_QUESTIONS:
+            continue
+        if r["last_list"] is None:
+            r["why"] = "no list yet"
+        elif r["new_questions"] >= REBUILD_MIN_NEW:
+            r["why"] = f"{r['new_questions']} new questions"
+        elif r["new_questions"] and (force or r["last_list"] < datetime.now(timezone.utc)
+                                     - timedelta(days=REBUILD_MAX_DAYS)):
+            r["why"] = f"{r['new_questions']} new questions, " + (
+                "forced" if force else f"list older than {REBUILD_MAX_DAYS} days")
+        else:
+            if r["new_questions"]:
+                log(f"questions: {r['slug']} waits - {r['new_questions']} new "
+                    f"(< {REBUILD_MIN_NEW}), list from {r['last_list']:%Y-%m-%d}")
+            continue
+        due.append(r)
+    return due
 
 
-def process(client=None, workers=4, skip_questions=False):
+def process(client=None, workers=4, skip_questions=False, force_lists=False):
     from analyze_comments import analyze_comments
     from client_questions import build
 
@@ -337,9 +385,9 @@ def process(client=None, workers=4, skip_questions=False):
 
     if not skip_questions:
         with get_conn() as conn, conn.cursor() as cur:
-            stale = clients_needing_questions(cur, cid)
+            stale = clients_needing_questions(cur, cid, force=force_lists)
         for r in stale:
-            log(f"questions: rebuilding {r['slug']} ({r['questions']:,} questions)")
+            log(f"questions: rebuilding {r['slug']} ({r['questions']:,} questions; {r['why']})")
             try:
                 res = build(r["slug"])
                 totals["lists_built"].append(r["slug"])
@@ -396,10 +444,14 @@ def main():
     ap.add_argument("--client", help="only this client slug")
     ap.add_argument("--limit", type=int, help="send at most this many URLs")
     ap.add_argument("--platform", choices=["reddit", "youtube"], help="send: only this platform")
+    ap.add_argument("--queue-id", type=int, action="append", dest="queue_ids",
+                    help="send: re-send this queue row whatever its status (repeatable)")
     ap.add_argument("--dry-run", action="store_true", help="collect/send: show what would be sent")
-    ap.add_argument("--delay", type=float, default=1.0, help="seconds between n8n posts (default 1)")
+    ap.add_argument("--delay", type=float, default=10.0, help="seconds between n8n posts (default 10)")
     ap.add_argument("--workers", type=int, default=4, help="parallel analysis batches (default 4)")
     ap.add_argument("--skip-questions", action="store_true", help="process: don't rebuild question lists")
+    ap.add_argument("--force-lists", action="store_true",
+                    help="process: rebuild every list with anything new, ignoring the 100-question / 30-day rule")
     args = ap.parse_args()
 
     if args.step == "status":
@@ -407,7 +459,8 @@ def main():
 
     def run():
         if args.step == "process":
-            return process(args.client, workers=args.workers, skip_questions=args.skip_questions)
+            return process(args.client, workers=args.workers, skip_questions=args.skip_questions,
+                           force_lists=args.force_lists)
         with get_conn() as conn, conn.cursor() as cur:
             cid = _client_filter(cur, args.client)
             commit = conn.rollback if args.dry_run else conn.commit   # dry run writes nothing
@@ -418,7 +471,7 @@ def main():
             if args.step in ("collect", "send"):
                 reconcile(cur, cid)            # don't re-send what n8n already stored
                 send(cur, conn, cid, limit=args.limit, dry_run=args.dry_run, delay=args.delay,
-                     platform=args.platform)
+                     platform=args.platform, queue_ids=args.queue_ids)
             commit()
 
     _locked(run)
