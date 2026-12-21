@@ -25,6 +25,7 @@ from db import get_conn
 from client_context import fetch_client_context, upsert_client_context
 from ingest_ai_visibility import slugify, ingest_file as ingest_ai_file
 from ingest_shopify_reports import ingest_file as _ingest_csv
+import sync_data
 
 # Bind to 0.0.0.0 by default so a VPS deployment is reachable from
 # outside the box. Override to 127.0.0.1 for strict local-only use.
@@ -575,9 +576,177 @@ def ingest_client_context(
     }
 
 
+# ---------------------------------------------------------------- live analytics
+# The n8n analytics sync writes GA4 and Search Console data every day
+# (ga4_by_source, ga4_by_channel_page, gsc_totals, gsc_by_query_page). These
+# tools read it through sync_data - the same code as the dashboard's Live views.
+
+_KIND_ALIASES = {"day": "day", "daily": "day", "week": "week", "weekly": "week",
+                 "month": "month", "monthly": "month"}
+
+
+def _live_kind(kind: str) -> str:
+    k = _KIND_ALIASES.get((kind or "month").strip().lower())
+    if not k:
+        raise ValueError("kind must be 'day', 'week' or 'month'")
+    return k
+
+
+def _live_period(period: str, kind: str) -> str:
+    """'latest', a month '2026-11', an ISO week '2026-W47' or any date ->
+    'latest' or the start date of the period of that kind containing it."""
+    from datetime import date as _d, timedelta as _td
+    per = (period or "latest").strip()
+    if per.lower() in ("latest", "last", "current", ""):
+        return "latest"
+    if re.fullmatch(r"\d{4}-\d{2}", per):
+        d = _d.fromisoformat(per + "-01")
+        if kind != "month":
+            raise ValueError("a month like '2026-11' needs kind='month'")
+    elif re.fullmatch(r"\d{4}-?W\d{1,2}", per, re.I):
+        y, w = re.split(r"-?W", per.upper())
+        d = _d.fromisocalendar(int(y), int(w), 1)
+        if kind != "week":
+            raise ValueError("an ISO week like '2026-W47' needs kind='week'")
+    else:
+        d = _d.fromisoformat(per[:10])
+    if kind == "month":
+        d = d.replace(day=1)
+    elif kind == "week":
+        d = d - _td(days=d.weekday())
+    return d.isoformat()
+
+
+def _live_call(fn, client, kind, *args, history_tool=""):
+    with get_conn() as conn, conn.cursor() as cur:
+        cli = _resolve_client(cur, client)
+    if not cli:
+        return {"error": f"no client matching '{client}'",
+                "hint": "call list_clients for valid slugs"}
+    try:
+        out = fn(cli["slug"], kind, *args)
+    except ValueError as e:
+        return {"error": str(e)}
+    if not out.get("periods", out.get("rows")):
+        out["note"] = (out.get("note") or "no synced data for this client and period")
+        if history_tool:
+            out["note"] += (f" - the daily sync may not cover this client yet; "
+                            f"{history_tool} has the older uploaded reports")
+    return out
+
+
+GA4_LIVE_BREAKDOWNS = {
+    "channel": "sessions by default channel group (Organic Search, Direct, Referral, ...)",
+    "page": "top landing pages",
+    "source": "top session sources (google, chatgpt.com, ...)",
+}
+
+
+@mcp.tool()
+def get_ga4_live(client: Any, kind: str = "month", limit: int = 0,
+                 breakdown: str = "", period: str = "latest") -> dict:
+    """
+    CURRENT Google Analytics 4 data for one client from the daily sync
+    (updated every morning, normally through yesterday). Prefer this over
+    get_ga4_summary for anything recent: "how did Outdoor Vitals' traffic
+    do this month?", "sessions per week since November", "how much traffic
+    came from ChatGPT yesterday?", "top landing pages last week".
+
+    Without breakdown: totals per period, oldest first - sessions, engaged
+    sessions, key events, revenue, AI-assistant sessions and ai_by_engine
+    (ChatGPT, Gemini, Perplexity, Claude, Copilot, ...).
+    kind - 'day', 'week' (Mon-Sun) or 'month'. limit - how many periods
+    (default 60 days / 26 weeks / 16 months).
+
+    With breakdown ('channel', 'page' or 'source'): the top rows for ONE
+    period - period is 'latest' (default), a month '2026-11', an ISO week
+    '2026-W47' or any date (the period of `kind` containing it).
+
+    partial=true means the period hasn't ended or Google's numbers haven't
+    settled yet: say "so far" and don't compare it with full periods as if
+    final. Weeks and months were pulled from Google as whole ranges, so
+    never add days up into a week or weeks into a month (users don't add up).
+    Data starts when the client was added to the sync (Nov 2026 for most).
+    Clients not in the sync return a note - use get_ga4_summary for their
+    older uploaded reports.
+    """
+    try:
+        k = _live_kind(kind)
+        bd = (breakdown or "").strip().lower()
+        if bd:
+            if bd not in GA4_LIVE_BREAKDOWNS:
+                return {"error": f"unknown breakdown '{breakdown}'", "valid": GA4_LIVE_BREAKDOWNS}
+            per = _live_period(period, k)
+            return _live_call(sync_data.ga4_breakdown, client, k, per, bd, int(limit) or 25,
+                              history_tool="get_ga4_summary")
+    except ValueError as e:
+        return {"error": str(e)}
+    return _live_call(sync_data.ga4_periods, client, k, int(limit) or None,
+                      history_tool="get_ga4_summary")
+
+
+GSC_LIVE_BREAKDOWNS = {
+    "query": "top search queries",
+    "page": "top landing pages",
+    "country": "top countries",
+    "device": "mobile / desktop / tablet split",
+}
+
+
+@mcp.tool()
+def get_gsc_live(client: Any, kind: str = "month", limit: int = 0,
+                 breakdown: str = "", period: str = "latest") -> dict:
+    """
+    CURRENT Google Search Console (organic web search) data for one client
+    from the daily sync (Google's data lags 2-3 days). Prefer this over
+    get_gsc_summary for anything recent: "how are Jamie Anne's Google clicks
+    this month?", "impressions per week since November", "top queries last
+    week for Bonjil", "which pages got the most clicks in November?".
+
+    Without breakdown: site totals per period, oldest first - clicks,
+    impressions, CTR %, average position. kind - 'day', 'week' (Mon-Sun) or
+    'month'. limit - how many periods (default 60 days / 26 weeks / 16 months).
+
+    With breakdown ('query', 'page', 'country' or 'device'): the top rows
+    for ONE period - period is 'latest' (default), a month '2026-11', an ISO
+    week '2026-W47' or any date. Google hides anonymised queries, so query
+    and page rows add up to less than the totals - coverage_note says how much.
+
+    partial=true means the period isn't over or not settled yet: say "so far".
+    Never add days into weeks or weeks into months. This has no branded /
+    non-branded split or AI Overview counts - those exist only in the older
+    uploaded reports (get_gsc_summary / get_gsc_breakdown). Clients not in
+    the sync return a note.
+    """
+    try:
+        k = _live_kind(kind)
+        bd = (breakdown or "").strip().lower()
+        if bd:
+            if bd not in GSC_LIVE_BREAKDOWNS:
+                return {"error": f"unknown breakdown '{breakdown}'", "valid": GSC_LIVE_BREAKDOWNS}
+            per = _live_period(period, k)
+            return _live_call(sync_data.gsc_breakdown, client, k, per, bd, int(limit) or 25,
+                              history_tool="get_gsc_summary")
+    except ValueError as e:
+        return {"error": str(e)}
+    return _live_call(sync_data.gsc_periods, client, k, int(limit) or None,
+                      history_tool="get_gsc_summary")
+
+
+def _newer_sync(cur, cid: int, table: str, extra: str = "") -> Optional[str]:
+    """Latest day the daily sync has for this client, if any."""
+    cur.execute(f"""SELECT max(period_start) AS d FROM {table}
+                     WHERE client_id = %s AND period_kind = 'day' {extra}""", (cid,))
+    d = cur.fetchone()["d"]
+    return d.isoformat() if d else None
+
+
 @mcp.tool()
 def get_ga4_summary(client: Any, limit: int = 12) -> dict:
     """
+    HISTORICAL GA4 reports (uploaded weekly/monthly reports, up to late
+    Nov 2026). For recent or daily numbers use get_ga4_live; when the sync
+    has newer data this returns live_data_through.
     GA4 (Google Analytics 4) traffic summary for one client: sessions,
     engaged sessions, engagement rate, key events, and AI-referral
     breakdown (chatgpt.com, gemini, claude.ai, perplexity, etc.) for
@@ -612,10 +781,14 @@ def get_ga4_summary(client: Any, limit: int = 12) -> dict:
                 (cli["id"], max(1, min(limit, 52))),
             )
             rows = cur.fetchall()
+            live = _newer_sync(cur, cli["id"], "ga4_by_source")
+    live_hint = ({"live_data_through": live,
+                  "live_hint": "the daily sync has newer GA4 data - call get_ga4_live"}
+                 if live else {})
     if not rows:
         return {"client": cli["name"], "slug": cli["slug"],
                 "periods": [],
-                "note": "no GA4 data ingested yet for this client"}
+                "note": "no GA4 data ingested yet for this client", **live_hint}
     periods = []
     for r in reversed(rows):  # chronological order for trends
         m = r["metrics"] or {}
@@ -654,6 +827,7 @@ def get_ga4_summary(client: Any, limit: int = 12) -> dict:
             "range": [min(p["period_start"] for p in periods),
                       max(p["period_end"] for p in periods)],
             "totals": totals,
+            **live_hint,
             "periods": periods}
 
 
@@ -661,6 +835,10 @@ def get_ga4_summary(client: Any, limit: int = 12) -> dict:
 def get_gsc_summary(client: Any, limit: int = 12, period_kind: str = "",
                     include_internal: bool = False) -> dict:
     """
+    HISTORICAL Search Console reports (uploaded, up to late Nov 2026) -
+    the only source for the branded split and AI Overview counts. For recent
+    clicks / impressions use get_gsc_live; when the sync has newer data this
+    returns live_data_through.
     Google Search Console (organic search) summary for one client: clicks,
     impressions, CTR %, average position, branded vs non-branded query
     split, and Google AI-features (AI Overviews / AI Mode) impressions,
@@ -705,9 +883,14 @@ def get_gsc_summary(client: Any, limit: int = 12, period_kind: str = "",
                 (cli["id"], max(1, min(int(limit), 52))),
             )
             rows = cur.fetchall()
+            live = _newer_sync(cur, cli["id"], "gsc_totals", "AND search_type = 'web'")
+    live_hint = ({"live_data_through": live,
+                  "live_hint": "the daily sync has newer Search Console data - call get_gsc_live"}
+                 if live else {})
     if not rows:
         return {"client": cli["name"], "slug": cli["slug"], "periods": [],
-                "note": "no GSC data ingested for this client (GSC access may still be pending)"}
+                "note": "no GSC data ingested for this client (GSC access may still be pending)",
+                **live_hint}
 
     periods = []
     for r in reversed(rows):  # chronological
@@ -759,6 +942,7 @@ def get_gsc_summary(client: Any, limit: int = 12, period_kind: str = "",
             "range": [min(p["period_start"] for p in periods),
                       max(p["period_end"] for p in periods)],
             "totals": totals,
+            **live_hint,
             "periods": periods}
 
 
@@ -782,6 +966,10 @@ def get_gsc_breakdown(client: Any, kind: str, period: str = "latest",
                       period_kind: str = "monthly", limit: int = 20,
                       include_internal: bool = False) -> dict:
     """
+    HISTORICAL (uploaded reports, up to late Nov 2026). For recent top
+    queries / pages / countries / devices use get_gsc_live(breakdown=...);
+    use this one for branded vs non-branded, search appearance, AI-features
+    and concern queries, which only the uploaded reports have.
     ONE specific Google Search Console breakdown for one client and one
     period - use this instead of pulling everything when the user asks
     for a specific slice: "top pages for Winona last month", "Outdoor
