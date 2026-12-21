@@ -1281,6 +1281,12 @@ function periodOptions(ps, kind, chosen) {
   }).join('');
 }
 function liveBdBlock(ps, kind, dims, lv, title) {
+  // Open on the newest finished period (what the tiles show), not a period that
+  // started today and is still nearly empty.
+  if (lv.period === 'latest') {
+    const done = ps.filter(p => !p.partial);
+    if (done.length && done[done.length - 1] !== ps[ps.length - 1]) lv.period = done[done.length - 1].period_start;
+  }
   return `<section class="block">
       <div class="block-head"><h2>${title}</h2><span class="hint">one period · top 25</span></div>
       <div class="filter-row" style="margin-top:0">
