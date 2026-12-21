@@ -257,13 +257,17 @@ def reconcile(cur, client_id=None):
 
 # n8n's "no comments found" / "0 comments extracted" is a finished URL, not a failure.
 NO_COMMENTS_RE = re.compile(r"\b(no|0|zero)\s+comments?\b", re.I)
+# Errors a retry can never fix: comments disabled / private (403), video or
+# thread deleted (404). Failed on the first report instead of re-sent.
+PERMANENT_RE = re.compile(r"\bstatus code (403|404)\b|\b(forbidden|not found|commentsDisabled)\b", re.I)
 
 
 def record_result(queue_id, comments_saved=None, error=None):
     """n8n's callback when it has finished one URL (POST
     /api/research/queue-result). Success marks it done straight away - even
     with 0 comments, which would otherwise look like a failure and be
-    re-sent; an error re-queues it, or fails it after MAX_ATTEMPTS."""
+    re-sent; an error re-queues it, or fails it after MAX_ATTEMPTS
+    (straight away for a permanent 403/404)."""
     error = (error or "").strip() or None
     if error and error.lower() in ("null", "none", "undefined", "false", "[]", "{}"):
         error = None                        # n8n expressions often turn an empty value into "null"
@@ -278,7 +282,8 @@ def record_result(queue_id, comments_saved=None, error=None):
         if not q:
             raise LookupError(f"no queued URL with queue_id {queue_id}")
         if error:
-            status = "failed" if q["attempts"] >= MAX_ATTEMPTS else "pending"
+            permanent = bool(PERMANENT_RE.search(error))
+            status = "failed" if permanent or q["attempts"] >= MAX_ATTEMPTS else "pending"
             cur.execute(
                 "UPDATE research_url_queue SET status = %s, last_error = %s WHERE id = %s",
                 (status, ("n8n: " + error)[:500], queue_id))
