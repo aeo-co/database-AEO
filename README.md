@@ -294,6 +294,16 @@ impressions) and `get_gsc_breakdown(client, kind, period, period_kind)`
 devices, search appearance, AI-Overview pages). Concern queries only
 with `include_internal=True`.
 
+**Live analytics (n8n daily sync):** `get_ga4_live(client, kind, limit,
+breakdown, period)` and `get_gsc_live(...)` read the sync tables through
+`sync_data.py`, the same code as the dashboard's Live views. They return
+per-day / week / month totals, or with `breakdown` the top channels /
+pages / sources (GA4) or queries / pages / countries / devices (GSC) for
+one period. `get_ga4_summary`, `get_gsc_summary` and `get_gsc_breakdown`
+read the older uploaded reports (to late Nov 2026). They return
+`live_data_through` when the sync has newer data, and they are still the
+only source for the branded split, AI-Overview counts and concern queries.
+
 **Audience research (Reddit / YouTube):** `get_client_questions` (the
 curated client-ready list from `client_questions.py`: top ~50 questions
 ranked by people asking, with intent, theme, competitors and 3 example
