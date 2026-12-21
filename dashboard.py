@@ -815,6 +815,7 @@ def research_stats(client: str):
 # always show the same numbers from the same SQL.
 # ---------------------------------------------------------------------------
 import mcp_server as _mcp
+import sync_data
 
 
 def _client_id(cur, slug):
@@ -885,8 +886,12 @@ def client_overview(client: str):
 
             cur.execute(
                 """SELECT (SELECT max(check_date) FROM ai_visibility_checks WHERE client_id = %(c)s) AS ai,
-                          (SELECT max(week_end) FROM gsc_weekly WHERE client_id = %(c)s) AS gsc,
-                          (SELECT max(week_end) FROM ga4_weekly WHERE client_id = %(c)s) AS ga4""",
+                          greatest((SELECT max(week_end) FROM gsc_weekly WHERE client_id = %(c)s),
+                                   (SELECT max(period_start) FROM gsc_totals
+                                     WHERE client_id = %(c)s AND period_kind = 'day')) AS gsc,
+                          greatest((SELECT max(week_end) FROM ga4_weekly WHERE client_id = %(c)s),
+                                   (SELECT max(period_start) FROM ga4_by_source
+                                     WHERE client_id = %(c)s AND period_kind = 'day')) AS ga4""",
                 {"c": cid})
             fresh = cur.fetchone()
 
@@ -924,6 +929,44 @@ def gsc_breakdown(client: str, kind: str, period: str = "latest",
     """One GSC breakdown (top pages, queries, countries, ...) for one period."""
     return _mcp.get_gsc_breakdown(client, kind, period=period, period_kind=period_kind,
                                   limit=limit, include_internal=internal)
+
+
+# --- Live data: the n8n analytics sync (GA4 / GSC straight from the APIs) ---
+
+def _live(fn, *args):
+    try:
+        out = fn(*args)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if isinstance(out, dict) and out.get("error", "").startswith("no client"):
+        raise HTTPException(status_code=404, detail=out["error"])
+    return out
+
+
+@app.get("/api/live/ga4")
+def live_ga4(client: str, kind: str = "month", limit: Optional[int] = None):
+    """GA4 totals per day / week / month from the daily sync (oldest first)."""
+    return _live(sync_data.ga4_periods, client, kind, limit)
+
+
+@app.get("/api/live/ga4-breakdown")
+def live_ga4_breakdown(client: str, kind: str = "month", period: str = "latest",
+                       dim: str = "channel", limit: int = 25):
+    """Top channels / landing pages / sources for one synced GA4 period."""
+    return _live(sync_data.ga4_breakdown, client, kind, period, dim, limit)
+
+
+@app.get("/api/live/gsc")
+def live_gsc(client: str, kind: str = "month", limit: Optional[int] = None):
+    """Search Console totals per day / week / month from the daily sync (oldest first)."""
+    return _live(sync_data.gsc_periods, client, kind, limit)
+
+
+@app.get("/api/live/gsc-breakdown")
+def live_gsc_breakdown(client: str, kind: str = "month", period: str = "latest",
+                       dim: str = "query", limit: int = 25):
+    """Top queries / pages / countries / devices for one synced Search Console period."""
+    return _live(sync_data.gsc_breakdown, client, kind, period, dim, limit)
 
 
 @app.get("/api/research/overview")

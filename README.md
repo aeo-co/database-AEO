@@ -21,6 +21,7 @@ Both servers run on the DigitalOcean droplet from `/root/database-AEO`.
 | `migrate_report_period.sql` | Historical hand-applied migration; already folded into `schema.sql`. |
 | `dashboard.py` | FastAPI app: JSON API + serves `index.html`, `reports.html`, `upload.html`. Also the n8n ingest endpoint. |
 | `mcp_server.py` | MCP server (Streamable HTTP, or stdio with `--stdio`). |
+| `sync_data.py` | Reads for the n8n analytics-sync tables (GA4 / GSC by day, week, month): totals per period and top-N breakdowns. Used by the dashboard's Live views. |
 | `ingest_*.py` | Loaders, one per source (see below). |
 | `ai_visibility_quality.py` | Rules for AI-visibility rows: what the n8n endpoint refuses, the `quality_flags` tags, the weekly completeness check. |
 | `client_context.py` | Shared embed + upsert helpers for brand-context docs. |
@@ -218,7 +219,17 @@ or more series, a table view behind every chart, and platform / series
 colours from a palette validated for colour-blind readers on the dark
 surface (blue / orange / aqua; sentiment blue vs red with a gray middle).
 A "Data through" line under the tabs shows each source's latest date and
-turns amber when it is more than two weeks old.
+turns amber when it is more than two weeks old. For Search and Traffic it
+takes the newer of the uploaded files and the daily sync.
+
+The Search and Traffic tabs have two data sources, switched at the top of
+the tab and remembered per browser: **Live · daily sync** (default) reads
+the n8n sync tables by day / week / month, and **Reports · files** is the
+uploaded history with its caveats and invalid-tracking marks. In Live, the
+tiles compare the newest *finished* period with the one before; an
+unfinished period is shown as "so far" and left off the week / month
+charts. A client with no synced data falls back to the uploaded reports
+with a note.
 
 Read endpoints (all take `?client=<slug>`):
 `/api/clients`, `/api/summary`, `/api/queries`, `/api/mentions`,
@@ -232,6 +243,12 @@ Read endpoints (all take `?client=<slug>`):
 `/api/research/comments`, `/api/research/sources`,
 `/api/research/client-questions` (`intent`, `theme`) - these call the same
 functions as the MCP tools, so the dashboard and Echo always agree.
+Live sync data (`kind` = `day` | `week` | `month`): `/api/live/ga4`,
+`/api/live/gsc` (totals per period, optional `limit`),
+`/api/live/ga4-breakdown` (`dim` = `channel` | `page` | `source`) and
+`/api/live/gsc-breakdown` (`dim` = `query` | `page` | `country` |
+`device`), both with `period` (`latest` or a period start date) and
+`limit`.
 `/api/ai-visibility/quality` (`client`, optional `week`) feeds the data
 quality view: one client's completeness, missing checks, flagged and
 refused rows for a week (default: the latest week with checks), plus a

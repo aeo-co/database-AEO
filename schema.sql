@@ -522,7 +522,7 @@ CREATE TABLE IF NOT EXISTS ga4_by_channel_page (
                            WHEN 'week' THEN period_start + 6
                            ELSE (period_start + interval '1 month' - interval '1 day')::date END) STORED,
     channel_group      TEXT NOT NULL,   -- sessionDefaultChannelGroup
-    landing_page       TEXT NOT NULL,   -- landingPagePlusQueryString; '(not set)' kept as-is
+    landing_page       TEXT NOT NULL,   -- GA4 landingPage (no query string); '(not set)' kept as-is
     landing_page_hash  TEXT GENERATED ALWAYS AS (md5(landing_page)) STORED,
     sessions           BIGINT NOT NULL DEFAULT 0,
     engaged_sessions   BIGINT NOT NULL DEFAULT 0,
