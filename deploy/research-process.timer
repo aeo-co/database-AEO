@@ -2,7 +2,7 @@
 Description=Weekly research pipeline (process)
 
 [Timer]
-OnCalendar=Mon *-*-* 08:00:00
+OnCalendar=Mon *-*-* 13:00:00 UTC
 Persistent=true
 RandomizedDelaySec=10m
 
