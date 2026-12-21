@@ -26,6 +26,9 @@ workflows and cannot overwrite the AI-visibility, Reddit or YouTube workflows.
   string, affiliate codes (`?avad=...`) made almost every session its own row and n8n ran out of memory.
 - **Memory:** n8n keeps every step's data until a run ends, so a long backfill of a large client can still run
   out of memory. Backfill one client at a time until the per-job sub-workflow restructure is done.
+- **Re-pulls replace, not just update:** each GA4/GSC write first deletes that job's date range for the
+  client, then inserts what Google returned, in one transaction. Before this, rows Google stopped returning
+  (e.g. a source renamed between a partial and the final pull) stayed behind with old numbers.
 - **Activate workflow 1**, or the 06:00 UTC schedule never fires. A manual run with `date_from`/`date_to`
   fills gaps (days and whole weeks/months inside the range).
 
