@@ -649,6 +649,11 @@ const state = {
   slug: null, tab: 'overview', cache: {},
   searchKind: storeGet('searchKind', 'monthly'), trafficKind: storeGet('trafficKind', 'monthly'),
   internal: storeGet('internal', false),
+  trafficSrc: storeGet('trafficSrc', 'live'), searchSrc: storeGet('searchSrc', 'live'),
+  live: {
+    traffic: { kind: storeGet('tLiveKind', 'week'), dim: 'channel', period: 'latest' },
+    search: { kind: storeGet('sLiveKind', 'week'), dim: 'query', period: 'latest' },
+  },
   gscKind: 'page', gscPeriod: 'latest', aiWeek: null,
   rq: { search: '', topic: '', platform: '' },
   rc: { search: '', sentiment: '', about: '', platform: '' },
@@ -675,6 +680,8 @@ const L = {
     () => api(`/api/ai-visibility/quality?client=${q(state.slug)}${state.aiWeek ? '&week=' + state.aiWeek : ''}`)),
   gsc: () => cached('gsc' + (state.internal ? '-i' : ''), () => api(`/api/gsc?client=${q(state.slug)}&internal=${state.internal}`)),
   ga4: () => cached('ga4', () => api(`/api/ga4?client=${q(state.slug)}`)),
+  liveGa4: () => cached('lga4-' + state.live.traffic.kind, () => api(`/api/live/ga4?client=${q(state.slug)}&kind=${state.live.traffic.kind}`)),
+  liveGsc: () => cached('lgsc-' + state.live.search.kind, () => api(`/api/live/gsc?client=${q(state.slug)}&kind=${state.live.search.kind}`)),
   rCQ: () => cached('r-cq', () => api(`/api/research/client-questions?client=${q(state.slug)}&limit=50`)),
   rOv: () => cached('r-ov', () => api(`/api/research/overview?client=${q(state.slug)}`)),
   rTopics: () => cached('r-topics', () => api(`/api/research/topics?client=${q(state.slug)}&limit=12`)),
@@ -683,7 +690,7 @@ const L = {
 };
 const TAB_DATA = {
   overview: ['overview', 'summary'], ai: ['summary', 'queries', 'mentions', 'topsources', 'quality'],
-  search: ['gsc'], traffic: ['ga4'], research: ['rCQ', 'rOv', 'rTopics', 'rSources'], shopify: ['shopify'],
+  search: ['liveGsc', 'gsc'], traffic: ['liveGa4', 'ga4'], research: ['rCQ', 'rOv', 'rTopics', 'rSources'], shopify: ['shopify'],
 };
 // After a tab renders, quietly load the other tabs' data one tab at a time
 // (most likely next first), so switching tabs is usually instant. Stops as
@@ -718,6 +725,7 @@ function renderTabs() {
 function setTab(tab) { state.tab = tab; writeHash(); renderTabs(); render(); }
 function setClient(slug) {
   state.slug = slug; state.gscPeriod = 'latest';
+  state.live.traffic.period = 'latest'; state.live.search.period = 'latest';
   state.rq = { search: '', topic: '', platform: '' };
   state.rc = { search: '', sentiment: '', about: '', platform: '' };
   state.cq = { intent: '', theme: '', all: false };
@@ -1061,10 +1069,12 @@ function setInternal(v) { state.internal = v; storeSet('internal', v); if (!v &&
 function setGscKind(k) { state.gscKind = k; refreshBreakdown(); }
 function setGscPeriod(p) { state.gscPeriod = p; refreshBreakdown(); }
 
-async function searchTab() {
+async function searchTab(fallback = '') {
+  if (state.searchSrc === 'live' && !fallback) return liveSearchTab();
   const data = await L.gsc();
   const kind = state.searchKind;
   const head = `<div class="filter-row">
+      ${srcSeg('search')}
       ${segButtons('Period', kind, [['monthly', 'Monthly'], ['weekly', 'Weekly']], 'setSearchKind')}
       <span class="spacer"></span>
       <label class="check"><input type="checkbox" ${state.internal ? 'checked' : ''} onchange="setInternal(this.checked)"> Show internal-only concern queries</label>
@@ -1091,7 +1101,7 @@ async function searchTab() {
       Pick “Concern queries” in the breakdown below to see them.</div>`;
   })() : '';
 
-  return `${head}<div class="tiles">${tiles}</div>${internalBlock}
+  return `${head}${fallback}<div class="tiles">${tiles}</div>${internalBlock}
     <section class="block"><div class="grid-2">
       ${chartCard({ id: 'gsc-clicks', title: 'Clicks from Google search', labels, series: [{ name: 'Clicks', color: C.s1, data: ps.map(p => p.clicks) }] })}
       ${chartCard({ id: 'gsc-brand', title: 'Branded vs non-branded clicks', hint: 'exported queries only',
@@ -1119,7 +1129,10 @@ async function searchTab() {
       <div class="card" style="margin-top:10px" id="gsc-breakdown"><p class="list-empty">Loading…</p></div>
     </section>`;
 }
-afterRender.search = () => { if (document.getElementById('gsc-breakdown')) refreshBreakdown(); };
+afterRender.search = () => {
+  if (document.getElementById('gsc-breakdown')) refreshBreakdown();
+  if (document.getElementById('live-bd')) refreshLiveBd();
+};
 
 async function refreshBreakdown() {
   const box = document.getElementById('gsc-breakdown');
@@ -1152,10 +1165,11 @@ async function refreshBreakdown() {
 function setTrafficKind(k) { state.trafficKind = k; storeSet('trafficKind', k); render(); }
 const engineName = k => String(k).split(' | ').pop();
 
-async function trafficTab() {
+async function trafficTab(fallback = '') {
+  if (state.trafficSrc === 'live' && !fallback) return liveTrafficTab();
   const data = await L.ga4();
   const kind = state.trafficKind;
-  const head = `<div class="filter-row">${segButtons('Period', kind, [['monthly', 'Monthly'], ['weekly', 'Weekly']], 'setTrafficKind')}</div>`;
+  const head = `<div class="filter-row">${srcSeg('traffic')}${segButtons('Period', kind, [['monthly', 'Monthly'], ['weekly', 'Weekly']], 'setTrafficKind')}</div>`;
   const ps = (data.periods || []).filter(p => p.period_kind === kind);
   if (!ps.length) return head + empty(data.note || `No ${kind} GA4 data for this client${(data.periods || []).length ? ' — try the other period' : ''}.`);
   const valid = ps.filter(p => !p.invalid);
@@ -1197,7 +1211,7 @@ async function trafficTab() {
       <td class="num">${p.not_reported && Object.keys(p.not_reported).some(k => k.endsWith('revenue_usd')) ? 'n/r' : money(p.revenue_usd)}</td>
       <td class="num">${fmtFull(aiS(p))}</td><td class="num">${fmtFull(p.direct ? p.direct.sessions : null)}</td></tr>`).join('');
 
-  return `${head}<div class="tiles">${tiles}</div>
+  return `${head}${fallback}<div class="tiles">${tiles}</div>
     ${invalid.length ? `<div class="warn">${invNote}</div>` : ''}
     <section class="block"><div class="grid-2">
       ${chartCard({ id: 'ga4-sessions', title: 'Sessions', labels: labelsAll,
@@ -1213,6 +1227,192 @@ async function trafficTab() {
       <div class="inner" style="overflow-x:auto"><table><thead><tr><th>Period</th><th class="num">Sessions</th><th class="num">Engaged</th><th class="num">Key events</th><th class="num">Revenue</th><th class="num">AI sessions</th><th class="num">Direct</th></tr></thead><tbody>${tableRows}</tbody></table></div>
     </section>`;
 }
+
+// ---------------------------------------------------------------------------
+// Live views: GA4 / Search Console from the daily n8n sync (day / week / month)
+// ---------------------------------------------------------------------------
+function srcSeg(tab) {
+  return segButtons('Data source', state[tab + 'Src'], [['live', 'Live · daily sync'], ['reports', 'Reports · files']],
+    tab === 'traffic' ? 'setTrafficSrc' : 'setSearchSrc');
+}
+function liveFallback(source) {
+  return `<div class="warn">No live ${source} data for this client yet (the daily sync has no access), so this shows the uploaded reports instead.</div>`;
+}
+function setTrafficSrc(v) { state.trafficSrc = v; storeSet('trafficSrc', v); render(); }
+function setSearchSrc(v) { state.searchSrc = v; storeSet('searchSrc', v); render(); }
+function setLiveKind(k) {
+  const tab = state.tab, lv = state.live[tab];
+  lv.kind = k; lv.period = 'latest';
+  storeSet(tab === 'traffic' ? 'tLiveKind' : 'sLiveKind', k); render();
+}
+function setLiveDim(d) { state.live[state.tab].dim = d; refreshLiveBd(); }
+function setLivePeriod(p) { state.live[state.tab].period = p; refreshLiveBd(); }
+
+const LIVE_KINDS = [['day', 'Daily'], ['week', 'Weekly'], ['month', 'Monthly']];
+const KIND_WORD = { day: 'day', week: 'week', month: 'month' };
+function liveLabel(p, kind) {
+  if (kind === 'month') return monthLabel(p.period_start);
+  if (kind === 'day') return dayLabel(p.period_start);
+  return `${dayLabel(p.period_start)}–${dayLabel(p.period_end)}`;
+}
+const soFar = p => p.partial ? ' (so far)' : '';
+function liveHead(tab, kind) {
+  return `<div class="filter-row">${srcSeg(tab)}${segButtons('Period', kind, LIVE_KINDS, 'setLiveKind')}</div>`;
+}
+function liveFoot(d, source) {
+  return `<p style="margin:14px 0 0;font-size:12px;line-height:1.5;color:var(--text-faint)">Pulled straight from ${source} by the daily sync (06:00 UTC)${d.loaded_at ? ` · last loaded ${escapeHtml(fmtWhen(d.loaded_at))}` : ''}.
+    Weeks run Monday–Sunday. A period marked “so far” hasn't ended or hasn't settled yet, and is updated every day until it has.</p>`;
+}
+// Compare the newest finished period with the one before it; the unfinished
+// one is shown separately as "so far" so a half week never looks like a drop.
+function livePick(ps) {
+  const done = ps.filter(p => !p.partial);
+  const open = ps.length && ps[ps.length - 1].partial ? ps[ps.length - 1] : null;
+  return { cur: done[done.length - 1], prev: done[done.length - 2], open };
+}
+// Days are plotted as they are (only the newest day or two are still settling);
+// unfinished weeks / months are left off the trend so they don't look like a fall.
+function livePlotted(ps, kind) { return kind === 'day' ? ps : ps.filter(p => !p.partial); }
+function periodOptions(ps, kind, chosen) {
+  return [...ps].reverse().map((p, i) => {
+    const v = i === 0 ? 'latest' : p.period_start;
+    const sel = (chosen === 'latest' && i === 0) || chosen === p.period_start;
+    return `<option value="${v}" ${sel ? 'selected' : ''}>${liveLabel(p, kind)}${soFar(p)}</option>`;
+  }).join('');
+}
+function liveBdBlock(ps, kind, dims, lv, title) {
+  return `<section class="block">
+      <div class="block-head"><h2>${title}</h2><span class="hint">one period · top 25</span></div>
+      <div class="filter-row" style="margin-top:0">
+        <select onchange="setLiveDim(this.value)" aria-label="Breakdown">
+          ${dims.map(([v, l]) => `<option value="${v}" ${lv.dim === v ? 'selected' : ''}>${l}</option>`).join('')}
+        </select>
+        <select onchange="setLivePeriod(this.value)" aria-label="Period">${periodOptions(ps, kind, lv.period)}</select>
+      </div>
+      <div class="card" style="margin-top:10px" id="live-bd"><p class="list-empty">Loading…</p></div>
+    </section>`;
+}
+
+const GA4_DIMS = [['channel', 'Channels'], ['page', 'Landing pages'], ['source', 'Traffic sources']];
+const GSC_DIMS = [['query', 'Queries'], ['page', 'Pages'], ['country', 'Countries'], ['device', 'Devices']];
+
+async function liveTrafficTab() {
+  const kind = state.live.traffic.kind;
+  const d = await L.liveGa4();
+  const head = liveHead('traffic', kind);
+  const ps = d.periods || [];
+  if (!ps.length) {
+    const rep = await L.ga4().catch(() => null);
+    if (rep && (rep.periods || []).length) return trafficTab(liveFallback('GA4'));
+    return head + empty(`No GA4 data for this client yet — neither synced nor uploaded. GA4 access may still be pending, or the property records no traffic.`);
+  }
+  const { cur, prev, open } = livePick(ps);
+  const prevLbl = prev ? 'vs ' + liveLabel(prev, kind) : '';
+  const openSub = (f, fmtFn = fmt) => open ? `<br>This ${KIND_WORD[kind]} so far: ${fmtFn(f(open))}` : '';
+  const tiles = cur ? [
+    tile('Sessions', fmt(cur.sessions), `${deltaHtml(pctDelta(cur.sessions, prev?.sessions), { label: prevLbl })}<br>${liveLabel(cur, kind)}${openSub(p => p.sessions)}`),
+    tile('Engaged sessions', fmt(cur.engaged_sessions), cur.sessions ? `${(100 * cur.engaged_sessions / cur.sessions).toFixed(0)}% of sessions` : ''),
+    tile('Key events', fmt(cur.key_events), deltaHtml(pctDelta(cur.key_events, prev?.key_events), { label: prevLbl }) + openSub(p => p.key_events)),
+    tile('Revenue', money(cur.revenue), deltaHtml(pctDelta(cur.revenue, prev?.revenue), { label: prevLbl }) + openSub(p => p.revenue, money)),
+    tile('Sessions from AI assistants', fmt(cur.ai_sessions), `${deltaHtml(pctDelta(cur.ai_sessions, prev?.ai_sessions), { label: prevLbl })}<br>ChatGPT, Gemini, Perplexity, Claude…`),
+  ].join('') : tile('Sessions', fmt(open.sessions), `${liveLabel(open, kind)} so far — no finished ${KIND_WORD[kind]} yet`);
+
+  const plot = livePlotted(ps, kind);
+  const labels = plot.map(p => liveLabel(p, kind));
+  const skipped = ps.filter(p => !plot.includes(p));
+  const skipNote = skipped.length ? `Not plotted (unfinished): ${skipped.map(p => liveLabel(p, kind)).join(', ')}.` : '';
+  const totals = {};
+  for (const p of plot) for (const [k, v] of Object.entries(p.ai_by_engine || {})) totals[k] = (totals[k] || 0) + v;
+  const top = Object.entries(totals).sort((a, b) => b[1] - a[1]).slice(0, 3).map(e => e[0]);
+  const engineSeries = top.map((name, i) => ({ name, color: [C.s1, C.s2, C.s3][i], data: plot.map(p => (p.ai_by_engine || {})[name] || 0) }));
+  const other = plot.map(p => Object.entries(p.ai_by_engine || {}).filter(([k]) => !top.includes(k)).reduce((s, [, v]) => s + v, 0));
+  if (other.some(v => v > 0)) engineSeries.push({ name: 'Other', color: C.other, data: other });
+
+  return `${head}<div class="tiles">${tiles}</div>
+    <section class="block"><div class="grid-2">
+      ${chartCard({ id: 'lga4-sessions', title: 'Sessions', labels, series: [{ name: 'Sessions', color: C.s1, data: plot.map(p => p.sessions) }], note: skipNote })}
+      ${chartCard({ id: 'lga4-ke', title: 'Key events', labels, series: [{ name: 'Key events', color: C.s1, data: plot.map(p => p.key_events) }] })}
+      ${chartCard({ id: 'lga4-rev', title: 'Revenue', hint: 'GA4 purchase revenue', labels, yFmt: v => money(v),
+        series: [{ name: 'Revenue', color: C.s1, data: plot.map(p => p.revenue) }] })}
+      ${engineSeries.length ? chartCard({ id: 'lga4-ai', title: 'Sessions from AI assistants, by assistant', hint: 'stacked', type: 'bar', stacked: true,
+        labels, series: engineSeries, note: 'Matched on GA4 session source (chatgpt.com, gemini.google.com, perplexity.ai, claude.ai, …). Last-click, so this is a floor.' })
+        : `<div class="card">${cardHead('Sessions from AI assistants')}<p class="list-empty">No sessions from AI assistants in these periods.</p></div>`}
+    </div></section>
+    ${liveBdBlock(ps, kind, GA4_DIMS, state.live.traffic, 'Where the traffic came from')}
+    ${liveFoot(d, 'GA4')}`;
+}
+
+async function liveSearchTab() {
+  const kind = state.live.search.kind;
+  const d = await L.liveGsc();
+  const head = liveHead('search', kind);
+  const ps = d.periods || [];
+  if (!ps.length) {
+    const rep = await L.gsc().catch(() => null);
+    if (rep && (rep.periods || []).length) return searchTab(liveFallback('Search Console'));
+    return head + empty(`No Search Console data for this client yet — neither synced nor uploaded. Access may still be pending.`);
+  }
+  const { cur, prev, open } = livePick(ps);
+  const prevLbl = prev ? 'vs ' + liveLabel(prev, kind) : '';
+  const tiles = cur ? [
+    tile('Clicks', fmt(cur.clicks), `${deltaHtml(pctDelta(cur.clicks, prev?.clicks), { label: prevLbl })}<br>${liveLabel(cur, kind)}${open ? `<br>This ${KIND_WORD[kind]} so far: ${fmt(open.clicks)}` : ''}`),
+    tile('Impressions', fmt(cur.impressions), deltaHtml(pctDelta(cur.impressions, prev?.impressions), { label: prevLbl })),
+    tile('Click-through rate', cur.ctr_pct != null ? cur.ctr_pct.toFixed(1) + '%' : '—',
+      prev && cur.ctr_pct != null && prev.ctr_pct != null ? deltaHtml(cur.ctr_pct - prev.ctr_pct, { unit: ' pts', label: prevLbl }) : ''),
+    tile('Average position', cur.avg_position != null ? cur.avg_position.toFixed(1) : '—',
+      prev && cur.avg_position != null && prev.avg_position != null ? deltaHtml(cur.avg_position - prev.avg_position, { unit: '', label: prevLbl + ' (lower is better)', lowerIsBetter: true }) : ''),
+  ].join('') : tile('Clicks', fmt(open.clicks), `${liveLabel(open, kind)} so far — no finished ${KIND_WORD[kind]} yet`);
+
+  const plot = livePlotted(ps, kind);
+  const labels = plot.map(p => liveLabel(p, kind));
+  const skipped = ps.filter(p => !plot.includes(p));
+  const dayNote = kind === 'day' ? 'Search Console reports about two days late, and its newest days keep filling in.' : '';
+  const skipNote = skipped.length ? `Not plotted (unfinished): ${skipped.map(p => liveLabel(p, kind)).join(', ')}.` : dayNote;
+  return `${head}<div class="tiles">${tiles}</div>
+    <section class="block"><div class="grid-2">
+      ${chartCard({ id: 'lgsc-clicks', title: 'Clicks from Google search', labels, series: [{ name: 'Clicks', color: C.s1, data: plot.map(p => p.clicks) }], note: skipNote })}
+      ${chartCard({ id: 'lgsc-impr', title: 'Impressions', labels, series: [{ name: 'Impressions', color: C.s1, data: plot.map(p => p.impressions) }] })}
+      ${chartCard({ id: 'lgsc-ctr', title: 'Click-through rate', labels, yFmt: v => Number(v).toFixed(1) + '%', yMin: 0,
+        series: [{ name: 'CTR %', color: C.s1, data: plot.map(p => p.ctr_pct) }] })}
+      ${chartCard({ id: 'lgsc-pos', title: 'Average position', hint: 'lower is better', labels, yFmt: v => Number(v).toFixed(1), yMin: 0,
+        series: [{ name: 'Position', color: C.s1, data: plot.map(p => p.avg_position) }] })}
+    </div></section>
+    ${liveBdBlock(ps, kind, GSC_DIMS, state.live.search, 'Breakdown')}
+    ${liveFoot(d, 'Search Console')}`;
+}
+
+async function refreshLiveBd() {
+  const box = document.getElementById('live-bd');
+  if (!box) return;
+  const tab = state.tab, lv = state.live[tab];
+  const { kind, dim, period } = lv;
+  const path = tab === 'traffic' ? 'ga4-breakdown' : 'gsc-breakdown';
+  box.classList.add('loading'); busy(+1);
+  try {
+    const d = await cached(`lbd|${tab}|${kind}|${dim}|${period}`, () =>
+      api(`/api/live/${path}?client=${q(state.slug)}&kind=${kind}&period=${q(period)}&dim=${dim}&limit=25`));
+    if (tab !== state.tab || dim !== lv.dim || period !== lv.period || kind !== lv.kind) return;
+    const rows = d.rows || [];
+    const dims = tab === 'traffic' ? GA4_DIMS : GSC_DIMS;
+    const label = (dims.find(x => x[0] === dim) || [, dim])[1];
+    const when = d.period_start ? `${d.period_start}${d.period_end && d.period_end !== d.period_start ? ' – ' + d.period_end : ''}${d.partial ? ' · so far' : ''}` : '';
+    const first = dim === 'page' ? 'Page' : dim === 'query' ? 'Query' : label.replace(/s$/, '');
+    const table = tab === 'traffic'
+      ? `<thead><tr><th>${first}</th><th class="num">Sessions</th><th class="num">Share</th><th class="num">Engaged</th><th class="num">Key events</th><th class="num">Revenue</th></tr></thead>
+         <tbody>${rows.map(r => `<tr><td class="wrap-cell">${escapeHtml(r.item)}</td><td class="num">${fmtFull(r.sessions)}</td>
+           <td class="num">${r.share_pct != null ? r.share_pct.toFixed(1) + '%' : '—'}</td><td class="num">${fmtFull(r.engaged_sessions)}</td>
+           <td class="num">${fmtFull(Math.round(r.key_events))}</td><td class="num">${money(r.revenue)}</td></tr>`).join('')}</tbody>`
+      : `<thead><tr><th>${first}</th><th class="num">Clicks</th><th class="num">Impressions</th><th class="num">CTR</th><th class="num">Position</th></tr></thead>
+         <tbody>${rows.map(r => `<tr><td class="wrap-cell">${escapeHtml(r.item)}</td><td class="num">${fmtFull(r.clicks)}</td><td class="num">${fmtFull(r.impressions)}</td>
+           <td class="num">${r.ctr_pct != null ? r.ctr_pct.toFixed(1) + '%' : '—'}</td><td class="num">${r.avg_position != null ? r.avg_position.toFixed(1) : '—'}</td></tr>`).join('')}</tbody>`;
+    box.innerHTML = `${cardHead(escapeHtml(label), escapeHtml(when))}
+      ${rows.length ? `<div style="overflow-x:auto"><table>${table}</table></div>` : `<p class="list-empty">${escapeHtml(d.note || 'No rows for this period.')}</p>`}
+      ${d.coverage_note ? `<p class="note">${escapeHtml(d.coverage_note)}</p>` : ''}`;
+  } catch (e) {
+    box.innerHTML = `<p class="list-empty">Couldn't load: ${escapeHtml(e.message)}</p>`;
+  } finally { box.classList.remove('loading'); busy(-1); }
+}
+afterRender.traffic = () => { if (document.getElementById('live-bd')) refreshLiveBd(); };
 
 // ---------------------------------------------------------------------------
 // Research (Reddit / YouTube)
