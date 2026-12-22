@@ -182,6 +182,8 @@
   .card-btn svg { width: 13px; height: 13px; flex: none; }
   .card-btn:hover { color: var(--text); border-color: #3a3d44; background: #1c1e23; }
   .card-btn:active { transform: translateY(1px); }
+  .card-btns { display: flex; gap: 6px; flex: none; }
+  .csv-row { display: flex; justify-content: flex-end; padding: 8px 12px 0; }
   .card-btn:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
   .card-btn[aria-pressed="true"] { color: var(--accent); border-color: #5a4318; background: #1d170b; }
   .card .note { font-size: 12px; color: var(--text-faint); margin: 8px 0 0; line-height: 1.5; }
@@ -562,7 +564,7 @@ function chartCard({ id, title, hint = '', labels, series, type = 'line', stacke
   pendingCharts.push({ id, labels, series, type, stacked, yFmt, yMin });
   return `
     <div class="card">
-      ${cardHead(escapeHtml(title), escapeHtml(hint), tableBtn(id))}
+      ${cardHead(escapeHtml(title), escapeHtml(hint), `<div class="card-btns">${csvBtn(csvSet('chart-' + id, title, ['Period', ...series.map(s => s.name)], labels.map((l, i) => [l, ...series.map(s => s.data[i])])))}${tableBtn(id)}</div>`)}
       <div class="chart-wrap${short ? ' short' : ''}"><canvas id="${id}" role="img" aria-label="${escapeHtml(title)}"></canvas></div>
       ${legend}
       <div class="table-view" id="tv-${id}">${table}</div>
@@ -573,6 +575,7 @@ const ICON = {
   table: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5"/><path d="M1.75 6.25h12.5M1.75 9.75h12.5M6.25 6.25v7"/></svg>',
   chart: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 13.5h12"/><path d="M3 10.5l3.2-3.6 2.6 2.2L13 4"/></svg>',
   arrow: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4"/></svg>',
+  download: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v8M4.75 7.5L8 10.75l3.25-3.25"/><path d="M2.5 11.5v1.25c0 .55.45 1 1 1h9c.55 0 1-.45 1-1V11.5"/></svg>',
   retry: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.5V5h-2.5"/></svg>',
 };
 function tableBtn(id) {
@@ -592,6 +595,45 @@ function toggleTable(id) {
   btn.setAttribute('aria-pressed', String(on));
   btn.title = on ? 'Back to the chart' : 'Show these numbers as a table';
   btn.innerHTML = on ? `${ICON.chart}<span>Chart</span>` : `${ICON.table}<span>Table</span>`;
+}
+
+// ---------------------------------------------------------------------------
+// CSV downloads. Each main table registers its rows when it renders (raw
+// values, not the rounded "12.3k" on screen); its CSV button downloads them.
+// A registered value can also be a function that fetches the rows on click.
+// ---------------------------------------------------------------------------
+const CSV = {};
+const csvName = t => String(t || 'table').toLowerCase().replace(/<[^>]*>/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+function csvSet(key, name, columns, rows) { CSV[key] = typeof columns === 'function' ? columns : { name, columns, rows }; if (typeof columns === 'function') CSV[key].csvName = name; return key; }
+function csvBtn(key) {
+  return `<button class="card-btn" onclick="downloadCsv('${key}')" title="Download this table as a CSV file">${ICON.download}<span>CSV</span></button>`;
+}
+function csvCell(v) {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'object') v = JSON.stringify(v);
+  let s = String(v);
+  // Text that starts like a formula would run in Excel / Sheets: make it plain text.
+  if (typeof v === 'string' && /^[=+\-@\t\r]/.test(s) && isNaN(Number(s))) s = "'" + s;
+  return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+async function downloadCsv(key) {
+  let d = CSV[key];
+  if (typeof d === 'function') {
+    const name = d.csvName;
+    busy(+1);
+    try { d = { name, ...(await d()) }; }
+    catch (e) { alert("Couldn't build the CSV: " + e.message); return; }
+    finally { busy(-1); }
+  }
+  if (!d) return;
+  const lines = [d.columns, ...d.rows].map(r => r.map(csvCell).join(','));
+  const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });   // BOM: Excel reads UTF-8
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  const now = new Date(), day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  a.download = `${state.slug}-${csvName(d.name)}-${day}.csv`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 
 function drawCharts() {
@@ -919,15 +961,18 @@ async function aiTab() {
         labels: summary.map(s => platformLabel(s.platform)),
         series: [{ name: 'Score', color: C.s1, data: summary.map(s => s.avg_visibility_score) }],
         yFmt: v => Number(v).toFixed(0), short: true })}
-      <div class="card">${cardHead('Mentioned alongside', 'other brands in the same answers')}
+      <div class="card">${cardHead('Mentioned alongside', 'other brands in the same answers', mentions.length ? csvBtn(csvSet('ai-mentions', 'brands mentioned alongside', ['Rank', 'Brand', 'Answers'], mentions.map((m, i) => [i + 1, m.name, m.count]))) : '')}
         ${rankList(mentions, 'No other brands showed up alongside this client yet.')}</div>
     </div></section>
     <section class="block">
-      <div class="block-head"><h2>Most cited sources</h2><span class="hint">domains the AI cited most, across all answers</span></div>
+      <div class="block-head"><h2>Most cited sources</h2><span class="hint">domains the AI cited most, across all answers</span>${topSources.length ? `<span class="head-ctrl">${csvBtn(csvSet('ai-sources', 'most cited sources', ['Rank', 'Domain', 'Citations'], topSources.map((m, i) => [i + 1, m.name, m.count])))}</span>` : ''}</div>
       <div class="inner" style="padding: 4px 20px 12px">${rankList(topSources, 'No sources captured yet for this client.')}</div>
     </section>
     <section class="block">
-      <div class="block-head"><h2>Queries tested</h2><span class="hint">click a query to expand the full response</span></div>
+      <div class="block-head"><h2>Queries tested</h2><span class="hint">click a query to expand the full response</span>${queries.length ? `<span class="head-ctrl">${csvBtn(csvSet('ai-queries', 'ai queries tested',
+        ['Platform', 'Date', 'Query', 'Visibility score', 'Brand position', 'Brands in answer', 'Brands mentioned', 'Cited domains', 'Related queries'],
+        queries.map(qq => [platformLabel(qq.platform), qq.check_date, qq.query_text, qq.visibility_score, qq.brand_position, qq.total_brands,
+          (qq.mentions || []).map(mentionName).filter(Boolean).join('; '), uniqueDomains(qq.sources).join('; '), (qq.related_queries || []).join('; ')])))}</span>` : ''}</div>
       <div class="inner">${queries.length ? `
         <details class="fold" open><summary><span class="s-name">All queries</span><span class="section-meta">${queries.length} quer${queries.length === 1 ? 'y' : 'ies'}</span></summary>
           <div style="overflow-x:auto"><table><thead><tr><th>Platform</th><th>Date</th><th>Query</th><th>Score</th><th>Position</th></tr></thead><tbody>${rows}</tbody></table></div>
@@ -1147,7 +1192,10 @@ async function refreshBreakdown() {
     const ai = kind.startsWith('ai_features');
     const rows = d.rows || [];
     box.innerHTML = `${d.WARNING ? `<div class="warn internal" style="margin-top:0">${escapeHtml(d.WARNING)}</div>` : ''}
-      ${cardHead(escapeHtml((d.description || kind).replace(/^./, ch => ch.toUpperCase())), d.period_start ? `${d.period_start} – ${d.period_end}` : '')}
+      ${cardHead(escapeHtml((d.description || kind).replace(/^./, ch => ch.toUpperCase())), d.period_start ? `${d.period_start} – ${d.period_end}` : '',
+        rows.length ? csvBtn(csvSet('gsc-bd', `search ${kind} ${d.period_start || ''}`,
+          ai ? ['Item', 'Impressions', 'Period start', 'Period end'] : ['Item', 'Clicks', 'Impressions', 'CTR %', 'Avg position', 'Period start', 'Period end'],
+          rows.map(r => ai ? [r.item, r.impressions, d.period_start, d.period_end] : [r.item, r.clicks, r.impressions, r.ctr_pct, r.avg_position, d.period_start, d.period_end]))) : '')}
       ${rows.length ? `<div style="overflow-x:auto"><table><thead><tr><th>${kind === 'page' || kind === 'ai_features_page' ? 'Page' : kind.startsWith('query') ? 'Query' : 'Item'}</th>
         ${ai ? '<th class="num">Impressions</th>' : '<th class="num">Clicks</th><th class="num">Impressions</th><th class="num">CTR</th><th class="num">Position</th>'}</tr></thead>
         <tbody>${rows.map(r => `<tr><td class="wrap-cell">${escapeHtml(r.item)}</td>
@@ -1223,7 +1271,10 @@ async function trafficTab(fallback = '') {
         note: 'Top three sources keep their colour; everything else is grouped as Other. GA4 last-click, so this is a floor.' }) : ''}
     </div></section>
     <section class="block">
-      <div class="block-head"><h2>All ${kind} periods</h2></div>
+      <div class="block-head"><h2>All ${kind} periods</h2><span class="head-ctrl">${csvBtn(csvSet('ga4-periods', `traffic ${kind} periods`,
+        ['Period start', 'Period end', 'Invalid', 'Sessions', 'Engaged sessions', 'Key events', 'Revenue USD', 'AI sessions', 'Direct sessions'],
+        [...ps].reverse().map(p => [p.period_start, p.period_end, p.invalid ? 'yes' : '', p.sessions, p.engaged_sessions, p.key_events,
+          p.not_reported && Object.keys(p.not_reported).some(k => k.endsWith('revenue_usd')) ? 'not reported' : p.revenue_usd, aiS(p), p.direct ? p.direct.sessions : null])))}</span></div>
       <div class="inner" style="overflow-x:auto"><table><thead><tr><th>Period</th><th class="num">Sessions</th><th class="num">Engaged</th><th class="num">Key events</th><th class="num">Revenue</th><th class="num">AI sessions</th><th class="num">Direct</th></tr></thead><tbody>${tableRows}</tbody></table></div>
     </section>`;
 }
@@ -1411,7 +1462,13 @@ async function refreshLiveBd() {
       : `<thead><tr><th>${first}</th><th class="num">Clicks</th><th class="num">Impressions</th><th class="num">CTR</th><th class="num">Position</th></tr></thead>
          <tbody>${rows.map(r => `<tr><td class="wrap-cell">${escapeHtml(r.item)}</td><td class="num">${fmtFull(r.clicks)}</td><td class="num">${fmtFull(r.impressions)}</td>
            <td class="num">${r.ctr_pct != null ? r.ctr_pct.toFixed(1) + '%' : '—'}</td><td class="num">${r.avg_position != null ? r.avg_position.toFixed(1) : '—'}</td></tr>`).join('')}</tbody>`;
-    box.innerHTML = `${cardHead(escapeHtml(label), escapeHtml(when))}
+    const csvKey = rows.length ? csvSet('live-bd', `${tab === 'traffic' ? 'traffic' : 'search'} ${label} ${kind} ${d.period_start || ''}`,
+      tab === 'traffic' ? [first, 'Sessions', 'Share %', 'Engaged sessions', 'Key events', 'Revenue', 'Period start', 'Period end', 'So far']
+                        : [first, 'Clicks', 'Impressions', 'CTR %', 'Avg position', 'Period start', 'Period end', 'So far'],
+      rows.map(r => tab === 'traffic'
+        ? [r.item, r.sessions, r.share_pct, r.engaged_sessions, r.key_events, r.revenue, d.period_start, d.period_end, d.partial ? 'yes' : '']
+        : [r.item, r.clicks, r.impressions, r.ctr_pct, r.avg_position, d.period_start, d.period_end, d.partial ? 'yes' : ''])) : null;
+    box.innerHTML = `${cardHead(escapeHtml(label), escapeHtml(when), csvKey ? csvBtn(csvKey) : '')}
       ${rows.length ? `<div style="overflow-x:auto"><table>${table}</table></div>` : `<p class="list-empty">${escapeHtml(d.note || 'No rows for this period.')}</p>`}
       ${d.coverage_note ? `<p class="note">${escapeHtml(d.coverage_note)}</p>` : ''}`;
   } catch (e) {
@@ -1481,7 +1538,12 @@ async function researchTab() {
       <div class="card">${topicRows || '<p class="list-empty">No topics yet.</p>'}</div>
     </section>
     <section class="block" id="r-questions-block">
-      <div class="block-head"><h2>Questions people ask</h2><span class="hint">most-upvoted first, duplicates merged</span></div>
+      <div class="block-head"><h2>Questions people ask</h2><span class="hint">most-upvoted first, duplicates merged</span><span class="head-ctrl">${csvBtn(csvSet('rq', 'research questions', async () => {
+        const f = state.rq;
+        const d = await api(`/api/research/questions?client=${q(state.slug)}&search=${q(f.search)}&topic=${q(f.topic)}&platform=${q(f.platform)}&limit=100`);
+        return { columns: ['Question', 'Upvotes', 'Platform', 'Subreddit', 'Thread / video', 'Link'],
+          rows: (d.questions || []).map(x => [x.question, x.score, x.platform, x.subreddit, x.source_title, x.source_url]) };
+      }))}</span></div>
       <div class="filter-row" style="margin-top:0">
         <input type="search" id="rq-search" placeholder="Search questions…" value="${escapeHtml(state.rq.search)}" aria-label="Search questions">
         <select id="rq-platform" aria-label="Platform"><option value="">Reddit + YouTube</option><option value="reddit" ${state.rq.platform === 'reddit' ? 'selected' : ''}>Reddit</option><option value="youtube" ${state.rq.platform === 'youtube' ? 'selected' : ''}>YouTube</option></select>
@@ -1490,7 +1552,12 @@ async function researchTab() {
       <div class="card" style="margin-top:10px" id="rq-list"><p class="list-empty">Loading…</p></div>
     </section>
     <section class="block" id="r-comments-block">
-      <div class="block-head"><h2>Comments</h2><span class="hint">most-upvoted first</span></div>
+      <div class="block-head"><h2>Comments</h2><span class="hint">most-upvoted first</span><span class="head-ctrl">${csvBtn(csvSet('rc', 'research comments', async () => {
+        const f = state.rc;
+        const d = await api(`/api/research/comments?client=${q(state.slug)}&search=${q(f.search)}&sentiment=${q(f.sentiment)}&about=${q(f.about)}&platform=${q(f.platform)}&limit=50`);
+        return { columns: ['Comment', 'Upvotes', 'Sentiment', 'About', 'Posted', 'Platform', 'Subreddit', 'Thread / video', 'Link'],
+          rows: (d.comments || []).map(x => [x.comment, x.score, x.sentiment, x.about, x.posted_at ? String(x.posted_at).slice(0, 10) : '', x.platform, x.subreddit, x.source_title, x.source_url]) };
+      }))}</span></div>
       <div class="filter-row" style="margin-top:0">
         <input type="search" id="rc-search" placeholder="Search comments…" value="${escapeHtml(state.rc.search)}" aria-label="Search comments">
         <select id="rc-sentiment" aria-label="Sentiment">${[['', 'Any sentiment'], ['positive', 'Positive'], ['negative', 'Negative'], ['neutral', 'Neutral'], ['mixed', 'Mixed']].map(([v, l]) => `<option value="${v}" ${state.rc.sentiment === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
@@ -1500,7 +1567,9 @@ async function researchTab() {
       <div class="card" style="margin-top:10px" id="rc-list"><p class="list-empty">Loading…</p></div>
     </section>
     <section class="block">
-      <div class="block-head"><h2>Most-discussed threads & videos</h2><span class="hint">by comments collected</span></div>
+      <div class="block-head"><h2>Most-discussed threads & videos</h2><span class="hint">by comments collected</span>${(sources.sources || []).length ? `<span class="head-ctrl">${csvBtn(csvSet('r-sources', 'threads and videos',
+        ['Platform', 'Title', 'Subreddit', 'Comments collected', 'Published', 'Link'],
+        sources.sources.map(v => [v.platform, v.title, v.subreddit, v.comments_collected, v.published_at ? String(v.published_at).slice(0, 10) : '', v.url])))}</span>` : ''}</div>
       <div class="inner" style="overflow-x:auto"><table><thead><tr><th>Platform</th><th>Thread / video</th><th class="num">Comments</th><th>Published</th></tr></thead><tbody>${srcRows}</tbody></table></div>
     </section></div></details>`;
 }
@@ -1517,7 +1586,11 @@ function clientQuestionsBlock(cq) {
   const intents = Object.keys(INTENT_LABEL).filter(i => qs.some(x => x.intent === i));
   const themes = [...new Set(qs.map(x => x.theme).filter(Boolean))].sort();
   const btn = (v, label, n) => `<button class="card-btn" data-cq-intent="${v}" aria-pressed="${state.cq.intent === v}">${label} <span class="muted">${n}</span></button>`;
-  return `<section class="block" id="r-cq-block">${head}<div class="card">
+  csvSet('cq', 'top customer questions', ['Rank', 'Question', 'People asking', 'Comments', 'Upvotes', 'Intent', 'Theme', 'Competitors', 'Platforms',
+      'Example 1', 'Example 1 link', 'Example 2', 'Example 2 link', 'Example 3', 'Example 3 link'],
+    qs.map(x => [x.rank, x.question, x.askers, x.mentions, x.total_score, INTENT_LABEL[x.intent] || x.intent, x.theme, (x.competitors || []).join('; '),
+      (x.platforms || []).join('; '), ...[0, 1, 2].flatMap(i => [(x.examples || [])[i]?.text?.trim() ?? '', (x.examples || [])[i]?.link ?? ''])]));
+  return `<section class="block" id="r-cq-block">${head.replace('</div>', `<span class="head-ctrl">${csvBtn('cq')}</span></div>`)}<div class="card">
     <div class="cq-filters">${btn('', 'All', qs.length)}${intents.map(i => btn(i, INTENT_LABEL[i], qs.filter(x => x.intent === i).length)).join('')}
       <select id="cq-theme" aria-label="Theme"><option value="">All themes</option>${themes.map(t => `<option value="${escapeHtml(t)}" ${state.cq.theme === t ? 'selected' : ''}>${escapeHtml(t)}</option>`).join('')}</select></div>
     <ul class="cq-list" id="cq-list">${cqItems(qs)}</ul>
@@ -1647,7 +1720,9 @@ async function shopifyTab() {
     if (!last || last.period !== s.report_period) groups.push({ period: s.report_period, sections: [] });
     groups[groups.length - 1].sections.push(s);
   }
+  let si = 0;
   const sectionTable = s => `<details class="fold"><summary><span class="s-name">${escapeHtml(s.section_name)}</span><span class="section-meta">${(s.rows || []).length} rows</span></summary>
+    ${(s.rows || []).length ? `<div class="csv-row">${csvBtn(csvSet('shop-' + (si++), `shopify ${s.report_period && !String(s.section_name || '').includes(s.report_period) ? s.report_period + ' ' : ''}${s.section_name}`, s.columns || [], s.rows || []))}</div>` : ''}
     <div class="table-scroll"><table><thead><tr>${(s.columns || []).map(c => `<th>${escapeHtml(c)}</th>`).join('')}</tr></thead>
     <tbody>${(s.rows || []).map(r => `<tr>${r.map(v => `<td>${escapeHtml(v)}</td>`).join('')}</tr>`).join('')}</tbody></table></div></details>`;
   return `<p class="note" style="margin-top:18px">Raw Shopify sections as uploaded. This view will be replaced once Shopify moves to the new upload framework.</p>` +
