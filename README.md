@@ -218,6 +218,13 @@ Charts follow one set of rules: one y-axis per chart, a legend for two
 or more series, a table view behind every chart, and platform / series
 colours from a palette validated for colour-blind readers on the dark
 surface (blue / orange / aqua; sentiment blue vs red with a gray middle).
+Every main table and chart has a **CSV** button that downloads raw values
+(not the rounded numbers on screen) as `<client>-<table>-<date>.csv`. That
+covers chart data, queries tested, cited sources, breakdowns, the GA4
+periods, the Shopify sections and the Research lists. Research questions
+and comments are fetched with the current filters, up to the API limits
+(100 questions, 50 comments). Text that would run as a spreadsheet formula
+is saved as plain text.
 A "Data through" line under the tabs shows each source's latest date and
 turns amber when it is more than two weeks old. For Search and Traffic it
 takes the newer of the uploaded files and the daily sync.
