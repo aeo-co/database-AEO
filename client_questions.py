@@ -25,7 +25,9 @@ Steps:
   5. Merge groups whose clean questions came out the same, re-rank.
   6. Final review (one LLM call): rewrite questions that still point at an
      unseen item ("this supplement"), drop unfixable ones, fold in
-     duplicates the embedding merge missed. Store the top --top as one run
+     duplicates the embedding merge missed, then a duplicate check (look-alike
+     pairs by embedding, confirmed by the LLM: would one answer satisfy both?)
+     folds same-need questions together. Store the top --top as one run
      in client_questions (run_at). Older
      runs stay; the latest run is the current list (v_client_questions).
 
@@ -58,11 +60,11 @@ CURATE_MODEL = os.getenv("CURATE_MODEL", "gpt-4.1")
 # each backend has its own thresholds.
 EMBED_BACKEND = os.getenv("QUESTIONS_EMBED", "openai")
 OPENAI_EMBED_MODEL = os.getenv("QUESTIONS_EMBED_MODEL", "text-embedding-3-small")
-THRESHOLDS = {               # (group: "same question", merge: same clean question after the LLM)
-    "openai": (0.70, 0.80),
-    "local": (0.75, 0.85),
+THRESHOLDS = {               # (group: "same question", merge: same clean question after
+    "openai": (0.70, 0.80, 0.66),  #  the LLM, dedupe: pairs the final duplicate check looks at)
+    "local": (0.75, 0.85, 0.72),
 }
-GROUP_THRESHOLD, MERGE_THRESHOLD = THRESHOLDS[EMBED_BACKEND]
+GROUP_THRESHOLD, MERGE_THRESHOLD, DEDUPE_THRESHOLD = THRESHOLDS[EMBED_BACKEND]
 SINGLETON_MIN_SCORE = 10     # a lone question needs this many upvotes to compete
 LLM_BATCH = 15
 MAX_MEMBERS_SHOWN = 8
@@ -420,6 +422,106 @@ def review(final, rows, client_name):
     return out, counts, usage
 
 
+DEDUPE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "pairs": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"a": {"type": "integer"}, "b": {"type": "integer"},
+                               "difference": {"type": "string"},
+                               "same": {"type": "boolean"}},
+                "required": ["a", "b", "difference", "same"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["pairs"],
+    "additionalProperties": False,
+}
+
+DEDUPE_PROMPT = """You check a ranked list of customer questions for {client} for duplicates before it is shown to the brand. You get the questions (id = rank, lower is stronger) and candidate pairs that look alike. Judge by the answer each asker needs, not by the wording.
+
+same = true when ONE good answer or article would fully satisfy both askers:
+- the same question in other words: "Are silicone rings worth buying?" / "Are silicone rings durable and comfortable?" / "Is a silicone ring a good choice for daily wear?" all ask whether silicone rings are good to wear - same.
+- "What is the best rugged MagSafe phone case?" / "What is the best protective MagSafe case for iPhone?" - same.
+- one is a slightly narrower wording that the broader answer naturally covers, or they use different names for the same product or practice (derma roller / microneedling, Kegels / pelvic floor exercises, ring / band).
+
+same = false when they need different answers:
+- one names a specific brand, model or product and the other does not: "Is Naturehike good for budget tents?" vs "What are the best budget tents?" - NOT the same. Two different brands - NOT the same.
+- different conditions, people or situations (safe during pregnancy vs safe with prolapse).
+- different product types (backpack vs tent, case vs screen protector).
+- different aspects of the same thing (how often vs does it work, how to use vs is it safe, where to buy vs which is best, grip vs protection).
+For each pair first write `difference`: in a few words, what b asks that a does not (a brand or model, a person or condition, a different aspect) - or "nothing" if they ask the same. Then set `same`: true only if the difference is "nothing" or a rewording the answer to a would already cover.
+Return exactly one result per given pair, with a and b as given."""
+
+
+def dedupe(final, rows, model, client_name):
+    """Duplicate check on the finished list: embeddings find look-alike pairs,
+    the LLM confirms which are the same need, and confirmed ones are folded
+    into the stronger question. Catches what the review leaves (it only
+    merges near-identical wording)."""
+    if len(final) < 2:
+        return final, {"pairs": 0, "merged": 0}, (0, 0)
+    questions = [g["llm"]["question"] for g in final]
+    emb = model.encode(questions)
+    sims = emb @ emb.T
+    cand = [(i, j) for i in range(len(final)) for j in range(i + 1, len(final))
+            if float(sims[i][j]) >= DEDUPE_THRESHOLD]
+    if not cand:
+        return final, {"pairs": 0, "merged": 0}, (0, 0)
+    ids = sorted({k for p in cand for k in p})
+    resp = _openai().chat.completions.create(
+        model=CURATE_MODEL,
+        temperature=0,
+        seed=42,
+        messages=[{"role": "system", "content": DEDUPE_PROMPT.format(client=client_name)},
+                  {"role": "user", "content": json.dumps(
+                      {"questions": [{"id": k, "question": questions[k]} for k in ids],
+                       "pairs": [{"a": i, "b": j} for i, j in cand]}, ensure_ascii=False)}],
+        response_format={"type": "json_schema", "json_schema": {
+            "name": "duplicate_pairs", "schema": DEDUPE_SCHEMA, "strict": True}},
+    )
+    usage = (resp.usage.prompt_tokens, resp.usage.completion_tokens) if resp.usage else (0, 0)
+    same = {(min(p["a"], p["b"]), max(p["a"], p["b"]))
+            for p in json.loads(resp.choices[0].message.content)["pairs"] if p["same"]}
+    same &= set(cand)                        # ignore pairs we didn't ask about
+
+    # Fold each item into the strongest item it is confirmed the same as. An
+    # item joins a group only if it was judged the same as that group's
+    # survivor itself - A~B and B~C must not drag C into A.
+    parent = {}
+    for i, j in sorted(same):
+        if j in parent or i in parent:
+            continue
+        parent[j] = i
+    groups = {}
+    for j, i in parent.items():
+        groups.setdefault(i, []).append(j)
+
+    out = []
+    for k, g in enumerate(final):
+        if k in parent:
+            continue
+        if k in groups:
+            members, comps = list(g["members"]), list(g["llm"]["competitors"])
+            for j in groups[k]:
+                members += final[j]["members"]
+                comps += final[j]["llm"]["competitors"]
+            new = _group_stats(rows, sorted(set(members)))
+            seen = {}
+            for c in comps:
+                seen.setdefault(c.strip().lower(), c.strip())
+            new["llm"] = dict(g["llm"], competitors=list(seen.values()))
+            new["review"] = g.get("review")
+            new["merged_from"] = [questions[j] for j in groups[k]]
+            g = new                          # no "examples": build() picks them for the merged group
+        out.append(g)
+    out.sort(key=lambda g: -g["rank_score"])
+    return out, {"pairs": len(cand), "merged": len(parent)}, usage
+
+
 def pick_examples(group, rows, model, n=3):
     """The member comments that ask the final question most directly, so the
     example links show the question being asked: comment text (not the
@@ -472,6 +574,10 @@ def build(client_slug, top=50, candidates=150, threshold=GROUP_THRESHOLD, dry_ru
     print(f"reviewing the final {len(final)} questions", flush=True)
     final, review_counts, (r_in, r_out) = review(final, rows, client["name"])
     tokens_in, tokens_out = tokens_in + r_in, tokens_out + r_out
+    final, dedupe_counts, (d_in, d_out) = dedupe(final, rows, model, client["name"])
+    tokens_in, tokens_out = tokens_in + d_in, tokens_out + d_out
+    print(f"duplicate check: {dedupe_counts['pairs']} look-alike pairs, "
+          f"{dedupe_counts['merged']} folded into a stronger question", flush=True)
     final = final[:top]
     rejected = {}
     for g in pool:
@@ -515,6 +621,7 @@ def build(client_slug, top=50, candidates=150, threshold=GROUP_THRESHOLD, dry_ru
         "client": client["name"], "client_slug": client_slug, "run_at": run_at.isoformat(),
         "questions_in": len(rows), "groups": len(groups), "curated": len(pool),
         "kept": len(kept), "final": len(final), "rejected": rejected, "review": review_counts,
+        "dedupe": dedupe_counts,
         "model": CURATE_MODEL, "tokens_in": tokens_in, "tokens_out": tokens_out,
         "embed": f"{model.backend}:{OPENAI_EMBED_MODEL if model.backend == 'openai' else 'local'}",
         "embed_tokens": model.tokens,
